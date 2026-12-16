@@ -2,7 +2,7 @@
   "name": "openai-api-pi-extension",
   "version": "0.2.0",
   "description": "Minimal modern Pi provider extension for any OpenAI-compatible gateway using the Responses API.",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/xz-dev/openai-api-pi-extension.git"
@@ -12,7 +12,7 @@
     "src/",
     "README.md",
     "docs/",
-    "LICENSE"
+    "LICENSE", "LICENSE-MIT"
   ],
   "engines": {
     "node": ">=22.19.0"

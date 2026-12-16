@@ -72,4 +72,4 @@ models:
 
 ## License
 
-MIT
+Licensed under [AGPL-3.0-only](LICENSE). Code contributed before c76af2d was released under the MIT License (see [LICENSE-MIT](LICENSE-MIT)); those notices are retained.
