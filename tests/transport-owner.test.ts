@@ -21,22 +21,22 @@ function events(id: string) {
   ];
 }
 
-for (const compressed of [false, true]) {
+for (const wsCompression of [false, true]) {
 for (const method of ["stream", "streamSimple"] as const) {
   for (const transport of ["auto", "websocket-cached", "websocket", "sse", undefined] as const) {
-    test(`SDK entry ${method}/${transport}, compression=${compressed}: bridge owns frames and actual transport`, async (t) => {
+    test(`SDK entry ${method}/${transport}, WS compression=${wsCompression}: bridge owns frames and actual transport`, async (t) => {
       const frames: Record<string, any>[] = [];
+      const httpEncodings: Array<string | undefined> = [];
       let wsConnections = 0;
-      let httpRequests = 0;
       let generations = 0;
       const http = createServer(async (request, response) => {
-        httpRequests++;
+        httpEncodings.push(request.headers["content-encoding"]);
         frames.push(await readJsonBody(request));
         response.writeHead(200, { "content-type": "text/event-stream" });
         for (const event of events(`resp_${++generations}`)) response.write(`data: ${JSON.stringify(event)}\n\n`);
         response.end("data: [DONE]\n\n");
       });
-      const wss = new WebSocketServer({ server: http, perMessageDeflate: compressed });
+      const wss = new WebSocketServer({ server: http, perMessageDeflate: wsCompression });
       wss.on("connection", (socket) => {
         wsConnections++;
         socket.on("message", (raw) => {
@@ -81,7 +81,7 @@ for (const method of ["stream", "streamSimple"] as const) {
       const usesSse = transport === "sse";
       const cached = transport === undefined || transport === "auto" || transport === "websocket-cached";
       assert.equal(!!(first as any).responseCheckpoint, cached, "resolved default also enables checkpoint capture");
-      assert.equal(httpRequests, usesSse ? 2 : 0);
+      assert.deepEqual(httpEncodings, usesSse ? ["zstd", "zstd"] : [], "one HTTP upload per SSE turn, none for WS/checkpoints");
       assert.equal(wsConnections, usesSse ? 0 : cached ? 1 : 2);
       const firstInput = [{ role: "system", content: "Use tools." },
         { role: "user", content: [{ type: "input_text", text: "one" }] }];
@@ -99,7 +99,7 @@ for (const method of ["stream", "streamSimple"] as const) {
       assert.equal(responses.getOpenAIResponsesWebSocketDebugStats?.(sessionId), undefined, "native planner/pool must stay unused");
       // Stock has no observer for explicit SSE; preserve that host behavior.
       if (!usesSse || responses.getOpenAIResponsesWebSocketDebugStats) {
-        const suffix = compressed ? " DEFLATE" : "";
+        const suffix = wsCompression ? " DEFLATE" : "";
         assert.deepEqual(notifications, [[usesSse ? "SSE Zstd" : `WS/full${suffix}`, model.id],
           [usesSse ? "SSE Zstd" : `${cached ? "WS/continuation" : "WS/full"}${suffix}`, model.id]]);
       }
@@ -157,7 +157,10 @@ test("auto reports actual SSE fallback; rejected observer cannot replay inferenc
   let upgrades = 0;
   let generations = 0;
   const http = createServer(async (request, response) => {
-    for await (const _chunk of request) { /* drain request */ }
+    assert.equal(request.headers["content-encoding"], "zstd");
+    const body = await readJsonBody(request) as Record<string, unknown>;
+    assert.notEqual(body.store, true, "SSE fallback must not store a checkpoint");
+    assert.equal(body.previous_response_id, undefined);
     generations++;
     response.writeHead(200, { "content-type": "text/event-stream" });
     for (const event of events("resp_fallback")) response.write(`data: ${JSON.stringify(event)}\n\n`);

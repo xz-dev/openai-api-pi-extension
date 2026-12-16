@@ -3,13 +3,19 @@
 ## Setup and verification
 
 ```text
-npm install --ignore-scripts
-npm test        # node:test provider lifecycle, loader, and transport tests
-npm run check   # node --check plus the full test suite
+npm ci
+npm run check   # node --check plus the full node:test suite
 ```
 
-For older development dependencies, see the
-[test-only host-helper setup](request-compression.md#checks-and-development).
+Use stock Pi dependencies and native Node.js 22.19 or newer; no preload is
+needed. After editing `packages/transport/src/`, run `npm run build` and include
+any changes to `packages/transport/dist/*.js` so bare Git installs work without
+dev dependencies. The build also generates type declarations for npm packages.
+
+On pull requests (including Dependabot updates) and weekly, CI compares both
+plugin stream entry points with the matching native Responses SDK on the locked
+Pi release and the newest stock release in the declared range. The latest job
+installs a matching pi-ai/coding-agent pair without changing the lockfile.
 
 ## Implementation entry points
 

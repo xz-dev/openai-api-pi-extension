@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { gunzipSync, zstdDecompressSync } from "node:zlib";
-import { createServer, type IncomingMessage, type Server } from "node:http";
+import { zstdDecompressSync } from "node:zlib";
+import { createServer, type Server } from "node:http";
 import { afterEach, test } from "node:test";
 import { WebSocketServer } from "ws";
 import { createOpenAIApiProvider } from "../index.ts";
 import { closeResponsesWebSockets } from "../src/responses-websocket-fetch.ts";
+import { readJsonBody } from "./fixtures/wire-decode.ts";
 
 const servers: Array<Server | WebSocketServer> = [];
 
@@ -43,24 +44,20 @@ function sseEvents(id: string) {
   ];
 }
 
-function decode(request: IncomingMessage, raw: Buffer): unknown {
-  const encoding = request.headers["content-encoding"];
-  const bytes =
-    encoding === "zstd" ? zstdDecompressSync(raw)
-    : encoding === "gzip" ? gunzipSync(raw)
-    : raw;
-  return JSON.parse(bytes.toString("utf8"));
+function assertUpload(body: unknown) {
+  assert.equal((body as { model: string }).model, "mock-gpt");
+  assert.deepEqual((body as { input: unknown }).input,
+    [{ role: "user", content: [{ type: "input_text", text: BIG }] }]);
 }
 
-// Direct SSE path: plugin opts in to the host helper at the final wire send.
+// Compress only at the final HTTP send.
 test("direct SSE request compresses the JSON body on the wire", async () => {
   const bodies: unknown[] = [];
   const encodings: Array<string | undefined> = [];
+  const labels: Array<string | undefined> = [];
   const http = createServer(async (request, response) => {
-    const raw: Buffer[] = [];
-    for await (const chunk of request) raw.push(Buffer.from(chunk as Uint8Array));
-    encodings.push(request.headers["content-encoding"] as string | undefined);
-    bodies.push(decode(request, Buffer.concat(raw)));
+    encodings.push(request.headers["content-encoding"]);
+    bodies.push(await readJsonBody(request));
     response.writeHead(200, { "content-type": "text/event-stream" });
     for (const event of sseEvents("resp_sse_compressed")) response.write(`data: ${JSON.stringify(event)}\n\n`);
     response.end("data: [DONE]\n\n");
@@ -72,12 +69,13 @@ test("direct SSE request compresses the JSON body on the wire", async () => {
   const output = await createOpenAIApiProvider().streamSimple(
     model(`http://127.0.0.1:${address.port}/v1`),
     { messages: [{ role: "user", content: BIG, timestamp: 1 }] },
-    { apiKey: "compress-key", transport: "sse", sessionId: "sse-compress" },
+    { apiKey: "compress-key", transport: "sse", sessionId: "sse-compress", onTransport: (label) => { labels.push(label); } },
   ).result();
   assert.equal(output.stopReason, "stop", output.errorMessage);
   assert.equal(bodies.length, 1);
-  assert.equal(encodings[0], "zstd");
-  assert.equal((bodies[0] as { model?: string }).model, "mock-gpt");
+  assert.deepEqual(encodings, ["zstd"]);
+  assertUpload(bodies[0]);
+  assert.deepEqual(labels, ["SSE Zstd"]);
 });
 
 // auto -> SSE fallback path goes through the same wrapped final sender.
@@ -85,15 +83,16 @@ for (const acceptedEncoding of ["zstd", "gzip", undefined]) {
 test(`auto SSE fallback labels the final upload encoding: ${acceptedEncoding ?? "identity"}`, async () => {
   const encodings: Array<string | undefined> = [];
   const labels: Array<string | undefined> = [];
+  let generations = 0;
   const http = createServer(async (request, response) => {
-    const raw: Buffer[] = [];
-    for await (const chunk of request) raw.push(Buffer.from(chunk as Uint8Array));
-    encodings.push(request.headers["content-encoding"] as string | undefined);
+    encodings.push(request.headers["content-encoding"]);
+    const body = await readJsonBody(request);
     if (request.headers["content-encoding"] !== acceptedEncoding) {
       response.writeHead(415, { "accept-encoding": acceptedEncoding ?? "identity" }).end();
       return;
     }
-    decode(request, Buffer.concat(raw)); // must parse cleanly after decode
+    assertUpload(body);
+    generations++;
     response.writeHead(200, { "content-type": "text/event-stream" });
     for (const event of sseEvents("resp_fallback_compressed")) response.write(`data: ${JSON.stringify(event)}\n\n`);
     response.end("data: [DONE]\n\n");
@@ -116,6 +115,7 @@ test(`auto SSE fallback labels the final upload encoding: ${acceptedEncoding ?? 
   assert.equal(output.stopReason, "stop", output.errorMessage);
   assert.deepEqual(encodings, acceptedEncoding === "zstd" ? ["zstd"]
     : acceptedEncoding === "gzip" ? ["zstd", "gzip"] : ["zstd", "gzip", "deflate", "br", undefined]);
+  assert.equal(generations, 1);
   assert.deepEqual(labels, [acceptedEncoding === "zstd" ? "SSE Zstd" : acceptedEncoding === "gzip" ? "SSE gzip" : "SSE"]);
 });
 }
@@ -128,7 +128,8 @@ test("websocket path sends plain JSON payloads without HTTP encoding", async () 
   const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
   servers.push(wss);
   await new Promise<void>((resolve) => wss.once("listening", resolve));
-  wss.on("connection", (socket) => {
+  wss.on("connection", (socket, request) => {
+    assert.equal(request.headers["content-encoding"], undefined);
     socket.on("message", (raw) => {
       frames.push(JSON.parse(String(raw)));
       for (const event of sseEvents("resp_ws_plain")) socket.send(JSON.stringify(event));
@@ -144,11 +145,12 @@ test("websocket path sends plain JSON payloads without HTTP encoding", async () 
   assert.equal(output.stopReason, "stop", output.errorMessage);
   assert.equal(frames.length, 1);
   assert.equal((frames[0] as { type?: string }).type, "response.create");
+  assertUpload(frames[0]);
 });
 
 // Caller-supplied fetch stays the final sender; compression wraps it.
 test("caller fetch sees compressed bytes at the final send", async () => {
-  const seen: Array<{ encoding: string | null; body: Uint8Array | string | undefined }> = [];
+  const seen: Array<{ encoding: string | null; body: Buffer }> = [];
   const output = await createOpenAIApiProvider().streamSimple(
     model("https://compress-caller.test/v1"),
     { messages: [{ role: "user", content: BIG, timestamp: 1 }] },
@@ -157,14 +159,8 @@ test("caller fetch sees compressed bytes at the final send", async () => {
       transport: "sse",
       sessionId: "caller-fetch-compress",
       fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
-        const headers = input instanceof Request ? new Headers(input.headers) : new Headers(init?.headers);
-        seen.push({
-          encoding: headers.get("content-encoding"),
-          body: (init?.body ?? (input instanceof Request ? await input.arrayBuffer() : undefined)) as
-            | Uint8Array
-            | string
-            | undefined,
-        });
+        const request = new Request(input, init);
+        seen.push({ encoding: request.headers.get("content-encoding"), body: Buffer.from(await request.arrayBuffer()) });
         const message = { id: "msg_r", type: "message", role: "assistant", status: "completed",
           content: [{ type: "output_text", text: "ok", annotations: [] }] };
         return new Response(
@@ -179,8 +175,9 @@ test("caller fetch sees compressed bytes at the final send", async () => {
     },
   ).result();
   assert.equal(output.stopReason, "stop", output.errorMessage);
-  assert.equal(seen[0]?.encoding, "zstd");
-  assert.ok(seen[0]?.body instanceof Uint8Array);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].encoding, "zstd");
+  assertUpload(JSON.parse(zstdDecompressSync(seen[0].body).toString("utf8")));
 });
 
 for (const supported of [true, false]) {

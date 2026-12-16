@@ -24,12 +24,15 @@
     "responses-api"
   ],
   "type": "module",
+  "workspaces": ["packages/transport"],
   "scripts": {
+    "build": "npm run build --workspace @xz-dev/ai-transport",
     "check": "node --check index.ts && npm run test",
-    "test": "node --import ./tests/fixtures/request-compression-preload.mjs --test tests/*.test.ts"
+    "test": "node --test tests/*.test.ts"
   },
   "dependencies": {
     "@opencode-ai/models": "*",
+    "@xz-dev/ai-transport": "^0.1.0",
     "minimatch": "11.0.1",
     "modelparams": "*",
     "openai": "6.40.0",

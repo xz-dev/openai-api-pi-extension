@@ -16,8 +16,8 @@
 
 ## Install
 
-Requires xz-dev/pi **1.3.0-xz.328.1.g2e2d9ad8** or newer
-([details](docs/request-compression.md#host-requirement)).
+Stock Pi and xz-dev/pi both support [request compression](docs/request-compression.md)
+without extra configuration. Use Node.js 22.19 or newer.
 
 ```text
 pi install git:github.com/xz-dev/openai-api-pi-extension
@@ -64,8 +64,8 @@ models:
   names, globs and `include_models`, defaults, migration, `/provider-metadata`.
 - [Transports](docs/transports.md): transport modes, recovery limits, wire
   credentials.
-- [Request compression](docs/request-compression.md): host requirement and
-  compression policy.
+- [Request compression](docs/request-compression.md): stock Pi and fork support,
+  compression policy, and wire labels.
 - [Response checkpoints](docs/response-checkpoints.md): storage, privacy and
   recovery limits.
 - [Development](docs/development.md): setup, checks, code map, test scope.

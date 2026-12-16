@@ -33,8 +33,8 @@ failure, while sessionless auto can select SSE immediately after its fresh retry
 Explicit `websocket` and `websocket-cached` modes fail without SSE fallback.
 Recovery belongs to this extension's Responses bridge, not Pi's built-in Codex
 transport. It requires no fork-only WebSocket state accessors or extra
-configuration. The host must meet the
-[compression API requirement](request-compression.md#host-requirement).
+configuration. [Request compression](request-compression.md) works on both stock
+Pi and compatible forks.
 
 The bridge uses Pi's existing request builder and response parser through its
 public `fetch` injection point; it does not copy Pi's Responses protocol code.
@@ -64,8 +64,7 @@ Stopping the host's ordinary retries after a started reference repair requires
 Pi's matching shared retry consumer; automatic overflow compaction remains a
 [separate recovery exception](response-checkpoints.md#reference-repair-retry-fence).
 Public context normalization is used only when available on the host, preserving
-system prompts and tool declarations; compression itself requires the updated
-host exports.
+system prompts and tool declarations.
 
 Because message conversion runs inside Pi's shared `transformMessages` step,
 the extension itself resolves ancestry, then drops empty-content user/assistant
@@ -91,12 +90,12 @@ prints the API key.
 
 ## Request compression
 
-Lossless HTTP and WebSocket compression reuses Pi's shared policy without changing
-model input or image quality. The default Working label shows the active algorithm,
-for example `SSE Zstd` or `WS/continuation DEFLATE`; uncompressed requests keep
-the original protocol label. See
-[compression and compatible hosts](request-compression.md) and the
-[paired Pi guide](https://github.com/xz-dev/pi/blob/main/docs/request-compression.md).
+Lossless HTTP and WebSocket compression uses the shared transport package on
+stock Pi, or the host's complete set of compression helpers when available.
+Neither path changes model input or image quality. The default Working label
+shows the active algorithm, for example `SSE Zstd` or
+`WS/continuation DEFLATE`; uncompressed requests keep the original protocol label.
+See [request compression](request-compression.md) for policy and limits.
 
 ## Response checkpoints
 

@@ -1,0 +1,29 @@
+{
+  "name": "@xz-dev/ai-transport",
+  "version": "0.1.0",
+  "description": "Host-independent request compression and WebSocket negotiation policy",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist/"],
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.19",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12",
+    "ws": "8.21.3"
+  }
+}

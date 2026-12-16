@@ -1,0 +1,54 @@
+name: Plugin checks
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "24 5 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  stock-pi:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [locked, latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - name: Verify Git install runtime matches the workspace build
+        if: matrix.host == 'locked'
+        run: |
+          rm packages/transport/dist/*.js
+          npm run build
+          git diff --exit-code -- packages/transport/dist
+          test -z "$(git ls-files --others --exclude-standard -- packages/transport/dist)"
+      - if: matrix.host == 'locked'
+        run: npm run check
+      - name: Install the latest compatible stock Pi pair without changing the lock
+        if: matrix.host == 'latest'
+        run: |
+          range=$(node -p 'require("./package.json").peerDependencies["@earendil-works/pi-coding-agent"]')
+          version=$(npm view "@earendil-works/pi-coding-agent@$range" version --json | node -pe 'require("semver").rsort([JSON.parse(require("node:fs").readFileSync(0, "utf8"))].flat())[0]')
+          npm install --no-save --package-lock=false "@earendil-works/pi-coding-agent@$version" "@earendil-works/pi-ai@$version"
+          node - "$version" <<'JS'
+          const assert = require("node:assert/strict");
+          const { satisfies } = require("semver");
+          const { peerDependencies } = require("./package.json");
+          for (const name of ["@earendil-works/pi-coding-agent", "@earendil-works/pi-ai"]) {
+            const { version } = require(`./node_modules/${name}/package.json`);
+            assert.equal(version, process.argv[2], name);
+            assert.ok(satisfies(version, peerDependencies[name]), `${name}@${version} outside peer range`);
+            console.log(`${name}@${version}`);
+          }
+          JS
+          git diff --exit-code -- package-lock.json
+      - if: matrix.host == 'latest'
+        run: node --test tests/responses-sdk-parity.test.ts
