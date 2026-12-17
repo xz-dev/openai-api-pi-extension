@@ -67,3 +67,9 @@ npm ls @xz-dev/ai-transport @earendil-works/pi-ai @earendil-works/pi-coding-agen
 ```
 
 回退：未来升级失败时，回退到本次验证的共享包 `0.1.0` 与支持原版的插件 `0.2.0` 产物（用上面记录的摘要识别本地候选），重新锁定并打包，不退回硬依赖 fork 的旧插件。首次切换前没有上一版经验证的共享包；若首次部署需回退，原版停用插件，不能安装 `c76af2d`；已使用旧完整 fork 的环境可回到 Pi `072847a42b0e8e7dc15df923e8874a4eeb6a5792` 和旧插件 `c76af2de8e7839b0899cd1f89765ff3e7cb00062`，Pi 上同时还原工具、清单和两份锁文件。无自动发布、推送或合并。
+
+## 环境代理补充验证
+
+- Linux 实装 Node 22.19.0 通过共享包 63 项测试，包含 HTTP(S) 转发、CONNECT、SOCKS5、PAC、`NO_PROXY` 和大小写环境变量。Linux、macOS 与 Windows 的 CI 都运行共享包和 scoped HTTP/WS/WSS 集成检查；未在本地运行 macOS 或 Windows。
+- Node 22.23.5 以新 tarball 和 `npm install --ignore-scripts --omit=dev` 安装原版 Pi `1.10.0`：无预加载的打包矩阵通过，保留首次压缩、415 降级、相同作用域复用及 WS 协商。原版 `0.84.2` 和 `1.10.0` 各以 tarball 内容运行 3 项代理集成测试，均通过；`0.84.2` 的同一份严格打包矩阵因 coding-agent 附带的 npm shrinkwrap 安装了第二份同版本 pi-ai，在检查包数量时停止。
+- 原生 Pi 接口不在本变更修改。配对接入点是 `packages/ai/src/api/openai-responses.ts` 的 `createClient`（现仅传 `fetch`）和 `packages/ai/src/api/openai-responses-websocket.ts` 的 `WebSocketWithProxy`（现映射到 `http:`/`https:` 并拒绝 SOCKS/PAC）。后续可在单层压缩包装**内侧**接入 `createEnvironmentProxyFetch(fetch, env)`，并按实际 `ws:`/`wss:` URL 解析 agent；不要把注入的桥 fetch 预压缩。

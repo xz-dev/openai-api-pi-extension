@@ -39,3 +39,19 @@
 #### Scenario: 升级兼容的宿主
 - **WHEN** 同一兼容宿主的原生入口和插件入口处理同一不涉及检查点的输入与事件流
 - **THEN** 解码后的协议字段和解析出的文本、工具调用及结束原因一致，除已声明的桥接传输差异外不丢弃宿主新增字段
+
+### Requirement: HTTP 和 WebSocket 支持环境代理
+
+传输包 MUST 依目标协议选择 HTTP、HTTPS、SOCKS4/4a/5/5h 或 PAC 代理，并应用大小写环境变量、npm 配置、ProviderEnv 和 `NO_PROXY`；不得修改全局 fetch、agent 或环境变量。压缩仍只应用于实际 HTTP 发送，WS 仍通过 SDK 协商压缩。
+
+#### Scenario: 代理与不代理的本地目标
+- **WHEN** 回环代理收到 HTTP、HTTPS 或 WS 请求，`NO_PROXY` 列出另一个目标
+- **THEN** 未排除的目标经过代理，排除的目标直连，调用方提供的 fetch 仍参与 HTTP 发送
+
+#### Scenario: 安全目标回退到 HTTP 代理
+- **WHEN** 未设置适用的 HTTPS 或 WSS 代理，但已设置 HTTP 代理和通用代理
+- **THEN** 优先使用 HTTP 代理并保留其协议；`NO_PROXY` 和 npm 的 `npm_config_noproxy` 同样接受等价的 IPv6 拼写
+
+#### Scenario: PAC 端口、候选与连接截止时间
+- **WHEN** PAC 按 WebSocket 目标端口匹配，首个 CONNECT 候选拒绝请求或不应答
+- **THEN** 按实际端口求值；拒绝的候选不得收到源站凭据，可在连接预算内尝试备用候选；取消或 10 秒截止时关闭挂起的 HTTP(S) CONNECT 套接字

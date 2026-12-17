@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
+import { gunzipSync } from "node:zlib";
+import type { Model } from "@earendil-works/pi-ai";
 import * as shared from "@xz-dev/ai-transport";
 
 const capabilities = {
@@ -45,3 +47,64 @@ for (const kind of ["absent", "partial", "complete"] as const) {
     }
   });
 }
+
+test("Responses SSE bridge uses the complete host encoder and its response label state", async () => {
+  const source = `
+    export * from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-ai"))};
+    export { getWebSocketCompressionEncoding, getWebSocketCompressionPolicy }
+      from ${JSON.stringify(import.meta.resolve("@xz-dev/ai-transport"))};
+    import { gzipSync } from "node:zlib";
+    const encodings = new WeakMap();
+    export const createRequestCompressionFetch = send => async (input, init) => {
+      const request = new Request(input, init);
+      const headers = new Headers(request.headers);
+      headers.set("content-encoding", "gzip");
+      const response = await send(new Request(request, { headers, body: gzipSync(await request.text()) }));
+      encodings.set(response, "gzip");
+      return response;
+    };
+    export const getRequestCompressionEncoding = response => encodings.get(response);
+    export const transportLabel = (transport, encoding) => encoding ? transport + " host/" + encoding : transport;
+  `;
+  const url = `data:text/javascript,${encodeURIComponent(source)}`;
+  const src = new URL("../src/", import.meta.url).href;
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      return specifier === "@earendil-works/pi-ai" && context.parentURL?.startsWith(src)
+        ? { url, shortCircuit: true }
+        : next(specifier, context);
+    },
+  });
+  try {
+    const { createResponsesWebSocketBridge } = await import("../src/responses-websocket-fetch.ts");
+    const host = await import(url);
+    const baseUrl = "https://host-compression.test/v1";
+    const model = {
+      id: "mock-gpt", name: "Mock GPT", provider: "openai-api-extension", api: "openai-responses", baseUrl,
+      reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 128000, maxTokens: 16384,
+    } satisfies Model<"openai-responses">;
+    const uploads: Request[] = [];
+    const labels: Array<string | undefined> = [];
+    const reply = new Response("ok");
+    const bridge = createResponsesWebSocketBridge(model, {
+      transport: "sse",
+      env: { NO_PROXY: "*" },
+      fetch: async (input, init) => { uploads.push(new Request(input, init)); return reply; },
+      onTransport: (label) => { labels.push(label); },
+    });
+    const payload = { model: model.id, input: "compress this ".repeat(300) };
+    const response = await bridge.fetch(`${baseUrl}/responses`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload),
+    });
+    assert.equal(response, reply);
+    assert.equal(host.getRequestCompressionEncoding(response), "gzip");
+    assert.equal(shared.getRequestCompressionEncoding(response), undefined);
+    assert.deepEqual(labels, ["SSE host/gzip"]);
+    assert.equal(uploads.length, 1);
+    assert.equal(uploads[0].headers.get("content-encoding"), "gzip");
+    assert.deepEqual(JSON.parse(gunzipSync(Buffer.from(await uploads[0].arrayBuffer())).toString()), payload);
+  } finally {
+    hooks.deregister();
+  }
+});

@@ -1,6 +1,10 @@
 # @xz-dev/ai-transport
 
-独立的 HTTP 请求压缩、WebSocket 协商策略与传输标签，不依赖 Pi。
+独立的 HTTP 请求压缩、WebSocket 协商策略、传输标签和环境代理，不依赖 Pi。
+
+- `createEnvironmentProxyFetch(fetch, env)` 保留调用方 fetch，通过 Undici dispatcher 支持 HTTP(S)、SOCKS 和 PAC；包装在 HTTP 压缩器内侧即可保留 `Request` 路径的代理设置。
+- `resolveEnvironmentProxy(target, env)` 按目标 URL 返回代理配置；WebSocket 调用方传入 `ws:` 或 `wss:` URL，再用 `createWebSocketProxyAgent(proxy)` 创建 `ws` 的 `agent`。
+- [环境变量、绕过规则与 PAC 限制](../../docs/transports.md#environment-proxies)
 
 ## 来源与许可
 

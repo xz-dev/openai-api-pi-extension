@@ -1,7 +1,7 @@
 {
   "name": "@xz-dev/ai-transport",
   "version": "0.1.0",
-  "description": "Host-independent request compression and WebSocket negotiation policy",
+  "description": "Host-independent proxy routing, request compression and WebSocket negotiation policy",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -25,5 +25,9 @@
     "typescript": "5.9.3",
     "vitest": "4.1.12",
     "ws": "8.21.3"
+  },
+  "dependencies": {
+    "proxy-agent": "8.0.3",
+    "undici": "7.30.5"
   }
 }

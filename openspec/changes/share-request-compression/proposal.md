@@ -4,7 +4,7 @@
 
 ## What Changes
 
-- 本仓维护独立、无 Pi 依赖的传输包，只接收 fork 已有的 HTTP 上传压缩、WS 协商策略和编码标签。
+- 本仓维护独立、无 Pi 依赖的传输包，包含 HTTP 上传压缩、WS 协商策略、编码标签和跨平台环境代理。
 - 第三方 Responses 请求在原版上使用该包；宿主提供完整兼容能力时优先复用宿主，避免两套状态和重复发送。
 - 继续使用当前宿主的 pi-ai 构造请求、解析事件；用真实安装和依赖更新测试发现上游行为变化。
 - 配对变更：xz-dev/pi 的 `consume-shared-request-compression`。原版支持不以 fork 发版为前提。
@@ -12,7 +12,7 @@
 ## Capabilities
 
 ### New Capabilities
-- `shared-request-compression`: 无宿主依赖的压缩策略及第三方请求在两种宿主上的传输一致性。
+- `shared-request-compression`: 无宿主依赖的压缩和环境代理策略及第三方请求在两种宿主上的传输一致性。
 
 ### Modified Capabilities
 

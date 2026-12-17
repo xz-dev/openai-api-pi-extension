@@ -36,7 +36,8 @@ The encoder and label readers always share one implementation's state.
 Pi's Responses adapter still serializes the request and parses the response.
 The bridge receives plain JSON, parses it, and selects a transport. Only the
 final HTTP sender compresses the body. Encoding before the bridge would break
-its JSON parser.
+its JSON parser. The final sender applies [environment proxy routing](transports.md#environment-proxies)
+without changing compression or WebSocket negotiation.
 
 The extension keeps no second downgrade cache. A refusal remembered by the
 selected policy stays remembered for its endpoint/credential scope until

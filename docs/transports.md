@@ -47,6 +47,51 @@ Where the host exposes `onTransport(transport, model)`, bridge requests report
 parser mode. Continuation labels describe the sent parent reference, not a
 server cache hit. Observer failures do not retry inference.
 
+## Environment proxies
+
+The extension honors proxy settings for Responses HTTP/SSE and WebSocket on
+Windows, macOS and Linux. Set variables before starting Pi, or pass a
+provider-scoped `env` when calling the provider programmatically. Scoped aliases
+are tried before process aliases of the same priority group; lowercase wins
+when both spellings of an alias are set. Empty values fall back to other aliases.
+
+| Destination | Settings in order (also lowercase) |
+| --- | --- |
+| `http:` | `NPM_CONFIG_HTTP_PROXY`, `HTTP_PROXY` |
+| `https:` | `NPM_CONFIG_HTTPS_PROXY`, `HTTPS_PROXY`, then HTTP settings |
+| `ws:` | `WS_PROXY`, then HTTP settings |
+| `wss:` | `WSS_PROXY`, then HTTPS settings, then HTTP settings |
+| Any of the above, if no earlier setting applies | `NPM_CONFIG_PROXY`, `ALL_PROXY` |
+
+An HTTP setting used for HTTPS or WSS retains its scheme. A scheme-less HTTP
+setting uses `http://`, even for a secure destination.
+
+`NPM_CONFIG_NOPROXY`, `NPM_CONFIG_NO_PROXY` or `NO_PROXY` (also lowercase)
+bypasses the proxy. Use comma- or space-separated hosts, domains or IPv6
+literals. A domain such as `example.com`, `.example.com`, or `*.example.com`
+matches the root and its subdomains. Equivalent IPv6 spellings match. Add a
+port to restrict the exclusion (`[::1]:8080` for IPv6). Set the value to `*` to
+bypass all proxies. HTTP redirects check the destination again.
+
+Proxy URLs can use `http://`, `https://`, `socks4://`, `socks4a://`, `socks5://`,
+`socks5h://` or `pac+http://`, `pac+https://`, `pac+file://`, `pac+data:` and
+`pac+ftp://`. The `socks4a` and `socks5h` variants let the proxy resolve the
+hostname. Ordinary HTTP(S) proxies forward plain HTTP and use CONNECT for HTTPS
+and WebSockets. A PAC-selected HTTP(S) proxy uses CONNECT even for plain HTTP
+requests, so that proxy must permit CONNECT to the target port. WebSocket PAC
+evaluation includes the target port. A rejected CONNECT tries the next PAC
+candidate without sending origin credentials to the proxy. PAC setup has a
+10-second total deadline; an expired deadline does not start another candidate.
+Aborting fetch or reaching its PAC deadline closes a pending HTTP(S) CONNECT
+socket. For a private CA, configure Node's trust store (for example,
+`NODE_EXTRA_CA_CERTS`) before starting Pi rather than disabling certificate
+verification.
+
+The extension does not patch global fetch or agents. Caller-provided fetch
+remains the final HTTP sender and must forward the `init.dispatcher` option to
+Node fetch to use the configured proxy. A cached WebSocket is not reused when
+the selected proxy changes.
+
 ## Credentials on the wire
 
 An explicit `Authorization` header overrides `apiKey`. Request headers override

@@ -37,7 +37,7 @@ jobs:
         run: |
           range=$(node -p 'require("./package.json").peerDependencies["@earendil-works/pi-coding-agent"]')
           version=$(npm view "@earendil-works/pi-coding-agent@$range" version --json | node -pe 'require("semver").rsort([JSON.parse(require("node:fs").readFileSync(0, "utf8"))].flat())[0]')
-          npm install --no-save --package-lock=false "@earendil-works/pi-coding-agent@$version" "@earendil-works/pi-ai@$version"
+          npm install --no-save "@earendil-works/pi-coding-agent@$version" "@earendil-works/pi-ai@$version"
           node - "$version" <<'JS'
           const assert = require("node:assert/strict");
           const { satisfies } = require("semver");
@@ -52,3 +52,19 @@ jobs:
           git diff --exit-code -- package-lock.json
       - if: matrix.host == 'latest'
         run: node --test tests/responses-sdk-parity.test.ts
+
+  environment-proxy:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - run: npm run test --workspace @xz-dev/ai-transport
+      - run: node --test --test-name-pattern "scoped HTTP proxy|honors scoped proxy" tests/request-compression.test.ts

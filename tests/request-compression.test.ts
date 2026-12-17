@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { zstdDecompressSync } from "node:zlib";
 import { createServer, type Server } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { afterEach, test } from "node:test";
 import { WebSocketServer } from "ws";
 import { createOpenAIApiProvider } from "../index.ts";
+import { listen, loopbackTls, startHttpProxy } from "../packages/transport/test/fixtures/loopback-proxy.ts";
 import { closeResponsesWebSockets } from "../src/responses-websocket-fetch.ts";
 import { readJsonBody } from "./fixtures/wire-decode.ts";
 
@@ -77,6 +80,86 @@ test("direct SSE request compresses the JSON body on the wire", async () => {
   assertUpload(bodies[0]);
   assert.deepEqual(labels, ["SSE Zstd"]);
 });
+
+for (const secure of [false, true]) {
+test(`scoped HTTP proxy keeps caller fetch and compresses ${secure ? "HTTPS/SSE" : "HTTP/SSE"} exactly once on the wire`, async (t) => {
+  const originalCa = getCACertificates("default");
+  if (secure) {
+    setDefaultCACertificates([loopbackTls.cert, ...originalCa]);
+    t.after(() => setDefaultCACertificates(originalCa));
+  }
+  const uploads: Array<{ encoding: string | undefined; body: unknown }> = [];
+  const sse: import("node:http").RequestListener = async (request, response) => {
+    uploads.push({ encoding: request.headers["content-encoding"], body: await readJsonBody(request) });
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    for (const event of sseEvents("resp_sse_proxy")) response.write(`data: ${JSON.stringify(event)}\n\n`);
+    response.end("data: [DONE]\n\n");
+  };
+  const origin = await listen(secure ? createHttpsServer(loopbackTls, sse) : createServer(sse), secure ? "https" : "http");
+  t.after(origin.close);
+  const proxy = await startHttpProxy();
+  t.after(proxy.close);
+  let calls = 0;
+  const output = await createOpenAIApiProvider().streamSimple(
+    model(`${origin.url}/v1`),
+    { messages: [{ role: "user", content: BIG, timestamp: 1 }] },
+    { apiKey: "compress-key", transport: "sse", env: { HTTP_PROXY: proxy.url, no_proxy: "never.invalid" },
+      fetch: (input, init) => { calls++; return globalThis.fetch(input, init); } },
+  ).result();
+  assert.equal(output.stopReason, "stop", output.errorMessage);
+  assert.equal(calls, 1);
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0].encoding, "zstd");
+  assertUpload(uploads[0].body);
+  assert.deepEqual(proxy.forwarded.map(({ url }) => url), secure ? [] : [`${origin.url}/v1/responses`]);
+  assert.deepEqual(proxy.tunnels, secure ? [new URL(origin.url).host] : []);
+});
+}
+
+for (const [secure, setting] of [[false, "ws_proxy"], [true, "WSS_PROXY"], [true, "HTTP_PROXY"], [false, "PAC"]] as const) {
+  test(`${secure ? "WSS" : "WS"} honors scoped proxy (${setting}), bypass and socket reuse boundaries`, async (t) => {
+    const originalCa = getCACertificates("default");
+    if (secure) {
+      setDefaultCACertificates([loopbackTls.cert, ...originalCa]);
+      t.after(() => setDefaultCACertificates(originalCa));
+    }
+    const server = secure ? createHttpsServer(loopbackTls) : createServer();
+    const wss = new WebSocketServer({ server, perMessageDeflate: true });
+    servers.push(wss);
+    const origin = await listen(server, secure ? "https" : "http");
+    t.after(origin.close);
+    const proxy = await startHttpProxy();
+    t.after(proxy.close);
+    let upgrades = 0;
+    const frames: unknown[] = [];
+    wss.on("connection", (socket, request) => {
+      upgrades++;
+      assert.equal(request.headers["content-encoding"], undefined);
+      assert.match(socket.extensions, /permessage-deflate/);
+      socket.on("message", (raw) => {
+        frames.push(JSON.parse(String(raw)));
+        for (const event of sseEvents(`resp_ws_proxy_${frames.length}`)) socket.send(JSON.stringify(event));
+      });
+    });
+    const provider = createOpenAIApiProvider();
+    const context = { messages: [{ role: "user" as const, content: BIG, timestamp: 1 }] };
+    const authority = new URL(origin.url).host;
+    const proxySelection = setting === "PAC"
+      ? { WS_PROXY: `pac+data:,${encodeURIComponent(`function FindProxyForURL(url) { return url.includes(":${new URL(origin.url).port}/") ? "PROXY ${new URL(proxy.url).host}" : "DIRECT"; }`)}` }
+      : { [setting]: proxy.url };
+    for (const noProxy of ["never.invalid", authority, "never.invalid"]) {
+      const output = await provider.streamSimple(model(`${origin.url}/v1`), context, {
+        apiKey: "compress-key", transport: "websocket-cached", sessionId: `ws-scoped-${setting}`,
+        env: { ...proxySelection, NO_PROXY: noProxy },
+      }).result();
+      assert.equal(output.stopReason, "stop", output.errorMessage);
+    }
+    assert.equal(upgrades, 2);
+    assert.deepEqual(proxy.tunnels, [authority]);
+    assert.equal(frames.length, 3);
+    assertUpload(frames[0]);
+  });
+}
 
 // auto -> SSE fallback path goes through the same wrapped final sender.
 for (const acceptedEncoding of ["zstd", "gzip", undefined]) {

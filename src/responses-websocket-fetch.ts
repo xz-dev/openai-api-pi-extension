@@ -14,7 +14,8 @@ import {
   type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import { permitsFullHistory, recordResponseAncestry, responseHeaders, type ResponseAncestryState } from "./checkpoint-adapter.ts";
-import { compressionFetch, getRequestCompressionEncoding, getWebSocketCompressionEncoding,
+import { createWebSocketProxyAgent, resolveEnvironmentProxy } from "@xz-dev/ai-transport";
+import { createResponsesHttpFetch, getRequestCompressionEncoding, getWebSocketCompressionEncoding,
   getWebSocketCompressionPolicy, transportLabel } from "./request-compression.ts";
 
 import { captureCheckpoint, hashCanonical, planCheckpoint, responseEventOutput, responseOutputItemsCapturable,
@@ -79,6 +80,7 @@ type BridgeOptions = Pick<
   SimpleStreamOptions,
   "apiKey" | "cacheRetention" | "fetch" | "sessionId" | "signal" | "timeoutMs" | "transport" | "websocketConnectTimeoutMs"
 > & {
+  env?: Readonly<Record<string, string | undefined>>;
   headers?: SimpleStreamOptions["headers"];
   responseAncestry?: ResponseAncestryState;
   checkpoints?: {
@@ -89,6 +91,8 @@ type BridgeOptions = Pick<
   // Optional public host capability; stock Pi need not expose it.
   onTransport?: (transport: string | undefined, model: Model<"openai-responses">) => void | Promise<void>;
 };
+
+type RoutedBridgeOptions = BridgeOptions & { websocketProxy?: string };
 
 const connections = new Map<string, Connection>();
 const anchors = new Map<string, Continuation>();
@@ -134,18 +138,21 @@ function effectiveResponseHeaders(model: Model<"openai-responses">, options: Bri
   return headers;
 }
 
-function preparationScopeKey(model: Model<"openai-responses">, options: BridgeOptions, wire?: Headers): string | undefined {
+function preparationScopeKey(model: Model<"openai-responses">, options: RoutedBridgeOptions, wire?: Headers): string | undefined {
   if (!cacheEnabled(options) || !options.sessionId) return undefined;
   const headers = effectiveResponseHeaders(model, options);
   if (!headers.has("authorization") && !headers.has("cf-aig-authorization")) return undefined;
   if (wire && [...headers].some(([name, value]) => wire.get(name) !== value)) return undefined;
-  return `${transportKey(model.baseUrl, options.sessionId)}\0${createHash("sha256").update(JSON.stringify({ model: [model.provider, model.api, model.id], headers: [...headers] })).digest("hex")}`;
+  return `${transportKey(model.baseUrl, options.sessionId)}\0${createHash("sha256").update(JSON.stringify({ model: [model.provider, model.api, model.id], proxy: options.websocketProxy, headers: [...headers] })).digest("hex")}`;
 }
 
-function connectionKey(model: Model<"openai-responses">, options: BridgeOptions, headers: Headers): string | undefined {
+function wireIdentity(headers: Headers, proxy: string | undefined): string {
+  return createHash("sha256").update(JSON.stringify([proxy, [...headers]])).digest("hex");
+}
+
+function connectionKey(model: Model<"openai-responses">, options: RoutedBridgeOptions, headers: Headers): string | undefined {
   if (!cacheEnabled(options) || !options.sessionId) return undefined;
-  const identity = createHash("sha256").update(JSON.stringify([...headers])).digest("hex");
-  return `${model.baseUrl}\0${options.sessionId}\0${identity}`;
+  return `${transportKey(model.baseUrl, options.sessionId)}\0${wireIdentity(headers, options.websocketProxy)}`;
 }
 
 function closeConnection(key: string | undefined, connection: Connection, reason: string): void {
@@ -176,13 +183,14 @@ function websocketHeaders(headers: Headers): Record<string, string> {
 
 type CompressionPolicy = Awaited<ReturnType<typeof getWebSocketCompressionPolicy>>;
 
-function createConnection(model: Model<"openai-responses">, options: BridgeOptions, headers: Headers, compression: CompressionPolicy, key: string | undefined): Connection {
+function createConnection(model: Model<"openai-responses">, options: RoutedBridgeOptions, headers: Headers, compression: CompressionPolicy, key: string | undefined): Connection {
   const apiKey = headers.get("authorization")?.replace(/^Bearer\s+/i, "")
     ?? (headers.has("cf-aig-authorization") ? "" : options.apiKey);
   const client = new OpenAI({ apiKey: apiKey || "unused", baseURL: model.baseUrl, maxRetries: 0 });
   // SDK constructor requires a key; alternate credential must not emit a dummy bearer.
   if (headers.has("cf-aig-authorization") && !headers.has("authorization")) client.apiKey = null;
   const ws = new ResponsesWS(client, {
+    agent: createWebSocketProxyAgent(options.websocketProxy),
     handshakeTimeout: options.websocketConnectTimeoutMs,
     headers: websocketHeaders(headers),
     perMessageDeflate: compression.perMessageDeflate,
@@ -204,7 +212,7 @@ function createConnection(model: Model<"openai-responses">, options: BridgeOptio
 
 function acquire(
   model: Model<"openai-responses">,
-  options: BridgeOptions,
+  options: RoutedBridgeOptions,
   headers: Headers,
   compression: CompressionPolicy,
   forceFresh = false,
@@ -502,8 +510,15 @@ export type ResponsesWebSocketBridge = {
  */
 export function createResponsesWebSocketBridge(
   model: Model<"openai-responses">,
-  options: BridgeOptions,
+  suppliedOptions: BridgeOptions,
 ): ResponsesWebSocketBridge {
+  const url = URL.parse(model.baseUrl);
+  if (url?.protocol === "https:") url.protocol = "wss:";
+  if (url?.protocol === "http:") url.protocol = "ws:";
+  const options: RoutedBridgeOptions = {
+    ...suppliedOptions,
+    websocketProxy: url && resolveEnvironmentProxy(url, suppliedOptions.env),
+  };
   let pending: Pending | undefined;
   let wireAncestry = options.responseAncestry ?? "legacy";
   // Provider retries reuse this bridge; a failed repair must stay terminal.
@@ -522,7 +537,7 @@ export function createResponsesWebSocketBridge(
   };
   let connectionLimitRetried = false;
   // Compression applies only at the real HTTP send; WS/JSON bridge input stays raw.
-  const fallbackFetch = compressionFetch(options.fetch ?? globalThis.fetch);
+  const fallbackFetch = createResponsesHttpFetch(options.fetch, options.env);
   const statusKey = transportKey(model.baseUrl, options.sessionId);
   // Both recovery policies bind to effective wire identity, never an unused API key.
   let checkpointKey = statusKey;
@@ -537,7 +552,7 @@ export function createResponsesWebSocketBridge(
     }
   };
   const bindCheckpointKey = (headers: Headers) => {
-    checkpointKey = `${statusKey}\0${createHash("sha256").update(JSON.stringify([...headers])).digest("hex")}`;
+    checkpointKey = `${statusKey}\0${wireIdentity(headers, options.websocketProxy)}`;
     // Invalidation follows identity even when SSE/uncached policy forbids reuse.
     anchorKey = options.sessionId ? checkpointKey : undefined;
   };

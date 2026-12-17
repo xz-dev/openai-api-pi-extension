@@ -13,6 +13,24 @@ import { encodeCheckpointOutput } from "../src/checkpoint-adapter.ts";
 import { readJsonBody } from "./fixtures/wire-decode.ts";
 
 const project = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const packages = new Set(["@isaacs/nonrecursive-glob-match", "@xz-dev/ai-transport", "balanced-match", "brace-expansion", "minimatch", "openai", "semver", "ws", "yaml"]);
+const { packages: locked } = JSON.parse(await readFile(join(project, "package-lock.json"), "utf8"));
+const visited = new Set<string>();
+// Preserve the lockfile's hoisting while copying only runtime modules into the plugin.
+function includeTransportDependencies(path: string) {
+  if (visited.has(path)) return;
+  visited.add(path);
+  for (const name of Object.keys(locked[path].dependencies ?? {})) {
+    let location = path;
+    while (location && !locked[`${location}/node_modules/${name}`]) {
+      location = location.includes("/node_modules/") ? location.slice(0, location.lastIndexOf("/node_modules/")) : "";
+    }
+    const dependency = `${location ? `${location}/` : ""}node_modules/${name}`;
+    if (dependency.startsWith("node_modules/")) packages.add(dependency.slice("node_modules/".length).split("/node_modules/")[0]);
+    includeTransportDependencies(dependency);
+  }
+}
+includeTransportDependencies("packages/transport");
 const input = (text: string) => ({ role: "user", content: [{ type: "input_text", text }] });
 const user = (text: string) => ({ role: "user" as const, content: text, timestamp: 1 });
 const textItem = (id: string) => ({ type: "message", id: `msg_${id}`, role: "assistant", status: "completed",
@@ -47,11 +65,10 @@ async function fixture(t: any, toolTurn = false, omitAnnotations = false) {
   for (const file of pkg.files) await cp(join(project, file), join(source, file), { recursive: true });
   await mkdir(join(source, "tests/fixtures"), { recursive: true });
   await cp(join(project, "tests/fixtures/checkpoint-cleanup-extension.ts"), join(source, "tests/fixtures/checkpoint-cleanup-extension.ts"));
-  const packages = ["@isaacs/nonrecursive-glob-match", "@xz-dev/ai-transport", "balanced-match", "brace-expansion", "minimatch", "openai", "semver", "ws", "yaml"];
   for (const name of packages) {
     await cp(join(project, "node_modules", name), join(source, "node_modules", name), { recursive: true, dereference: true });
   }
-  assert.deepEqual((await readdir(join(source, "node_modules"))).sort(), packages.map((name) => name.split("/")[0]).sort());
+  assert.deepEqual((await readdir(join(source, "node_modules"))).sort(), [...packages].map((name) => name.split("/")[0]).sort());
   const prohibited: string[] = [];
   const hook = registerHooks({ resolve(specifier, context, next) {
     if (context.parentURL?.startsWith(pathToFileURL(source).href) && specifier.startsWith("@earendil-works/pi-ai/api/")) {
