@@ -34,7 +34,7 @@
     "minimatch": "11.0.1",
     "modelparams": "*",
     "openai": "6.40.0",
-    "semver": "^7.8.5",
+    "semver": "^7.8.6",
     "ws": "^8.18.0",
     "yaml": "^2.9.1"
   },
