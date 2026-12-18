@@ -23,13 +23,17 @@ jobs:
           node-version: "22"
           cache: npm
       - run: npm ci
-      - name: Verify Git install runtime matches the workspace build
+      - name: Verify installed transport uses the public Git pin
         if: matrix.host == 'locked'
         run: |
-          rm packages/transport/dist/*.js
-          npm run build
-          git diff --exit-code -- packages/transport/dist
-          test -z "$(git ls-files --others --exclude-standard -- packages/transport/dist)"
+          node <<'JS'
+          const assert = require('node:assert/strict');
+          const pin = require('./package.json').dependencies['@xz-dev/ai-transport'];
+          assert.match(pin, /^git\+https:\/\/github\.com\/xz-dev\/pi-extension-utils\.git#[0-9a-f]{40}$/);
+          const entry = require('./package-lock.json').packages['node_modules/@xz-dev/ai-transport'];
+          assert.equal(entry.resolved, pin);
+          assert.ok(!entry.link);
+          JS
       - if: matrix.host == 'locked'
         run: npm run check
       - name: Install the latest compatible stock Pi pair without changing the lock
@@ -66,5 +70,25 @@ jobs:
           node-version: "22"
           cache: npm
       - run: npm ci
-      - run: npm run test --workspace @xz-dev/ai-transport
+      - name: Resolve transport revision
+        id: transport
+        shell: bash
+        run: |
+          node -e 'const pin = require("./package.json").dependencies["@xz-dev/ai-transport"]; const sha = pin.split("#")[1]; if (!/^[0-9a-f]{40}$/.test(sha)) process.exit(1); console.log(`sha=${sha}`)' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: xz-dev/pi-extension-utils
+          ref: ${{ steps.transport.outputs.sha }}
+          path: transport-source
+          persist-credentials: false
+      - name: Rebuild and test the pinned transport
+        working-directory: transport-source
+        shell: bash
+        run: |
+          npm ci
+          rm -r dist
+          npm run build
+          git diff --exit-code -- dist
+          test -z "$(git ls-files --others --exclude-standard -- dist)"
+          npm test
       - run: node --test --test-name-pattern "scoped HTTP proxy|honors scoped proxy" tests/request-compression.test.ts

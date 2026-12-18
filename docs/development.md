@@ -8,9 +8,9 @@ npm run check   # node --check plus the full node:test suite
 ```
 
 Use stock Pi dependencies and native Node.js 22.19 or newer; no preload is
-needed. After editing `packages/transport/src/`, run `npm run build` and include
-any changes to `packages/transport/dist/*.js` so bare Git installs work without
-dev dependencies. The build also generates type declarations for npm packages.
+needed. The `ai-transport` branch of `xz-dev/pi-extension-utils` owns the
+transport sources, runtime and type declarations. Pin the full reviewed commit
+in `package.json` and regenerate the lockfile. CI rebuilds and tests that commit.
 
 On pull requests (including Dependabot updates) and weekly, CI compares both
 plugin stream entry points with the matching native Responses SDK on the locked

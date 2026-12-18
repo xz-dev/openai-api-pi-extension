@@ -30,7 +30,7 @@ function includeTransportDependencies(path: string) {
     includeTransportDependencies(dependency);
   }
 }
-includeTransportDependencies("packages/transport");
+includeTransportDependencies("node_modules/@xz-dev/ai-transport");
 const input = (text: string) => ({ role: "user", content: [{ type: "input_text", text }] });
 const user = (text: string) => ({ role: "user" as const, content: text, timestamp: 1 });
 const textItem = (id: string) => ({ type: "message", id: `msg_${id}`, role: "assistant", status: "completed",

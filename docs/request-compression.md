@@ -8,9 +8,9 @@ fewer tokens or guaranteed latency savings.
 ## Compression implementation
 
 On stock Pi, the bridge uses `@xz-dev/ai-transport`: the shared HTTP and
-WebSocket policy, including encoding labels. Git installs use the workspace's
-built JavaScript without a compiler; packed installs resolve the ordinary npm
-dependency.
+WebSocket policy, including encoding labels. Git and packed installs use the same
+public HTTPS Git commit from `xz-dev/pi-extension-utils`. The commit includes
+built JavaScript and declarations; no GitHub Packages login is needed.
 
 If `@earendil-works/pi-ai` exports all five compatible helpers, the bridge
 uses the host's entire group instead:

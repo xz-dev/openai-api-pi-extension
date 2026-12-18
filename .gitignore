@@ -4,5 +4,4 @@ node_modules/
 *.log
 package-lock.json
 !/package-lock.json
-/packages/transport/dist/*.d.ts
 bun.lock

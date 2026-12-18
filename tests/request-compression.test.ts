@@ -6,7 +6,7 @@ import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { afterEach, test } from "node:test";
 import { WebSocketServer } from "ws";
 import { createOpenAIApiProvider } from "../index.ts";
-import { listen, loopbackTls, startHttpProxy } from "../packages/transport/test/fixtures/loopback-proxy.ts";
+import { listen, loopbackTls, startHttpProxy } from "./fixtures/transport/loopback-proxy.ts";
 import { closeResponsesWebSockets } from "../src/responses-websocket-fetch.ts";
 import { readJsonBody } from "./fixtures/wire-decode.ts";
 
