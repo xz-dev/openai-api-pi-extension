@@ -49,7 +49,7 @@
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "^0.84.2",
-    "@earendil-works/pi-coding-agent": "^0.84.2",
+    "@earendil-works/pi-coding-agent": "^1.8.0",
     "@types/ws": "^8.18.1"
   }
 }
