@@ -31,7 +31,7 @@
   "dependencies": {
     "@opencode-ai/models": "*",
     "@xz-dev/ai-transport": "git+https://github.com/xz-dev/pi-extension-utils.git#978c7200512945b0ef9f1e3ef8a8980e07e77021",
-    "minimatch": "11.0.1",
+    "minimatch": "11.0.13",
     "modelparams": "*",
     "openai": "6.40.0",
     "semver": "^7.8.5",
