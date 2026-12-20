@@ -26,6 +26,7 @@ import {
   type RefreshModelsContext,
 } from "@earendil-works/pi-ai";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/compat";
+import { createEnvironmentProxyFetch } from "@xz-dev/ai-transport";
 import { adoptResponseAncestry, checkpointCandidate, checkpointsEnabled, encodeCheckpointOutput, responseAncestry, type CheckpointOptions,
   type ResponseAncestryState } from "./src/checkpoint-adapter.ts";
 import { compileCatalogInWorker } from "./src/metadata-compile.ts";
@@ -41,7 +42,8 @@ import {
   type MetadataFields,
   type ModelSelection,
 } from "./src/model-metadata.ts";
-import { parseMetadataConfig } from "./src/metadata-config.ts";
+import { PLUGIN_CONFIG_FILE } from "./src/metadata-config.ts";
+import { parseFixedProxyConfig, parsePluginMetadataConfig } from "./src/plugin-config.ts";
 import { selectModels } from "./src/metadata-glob.ts";
 import { renderCompiledCatalog } from "./src/metadata-view.ts";
 import { formatPluginOutput, notifyPlugin } from "./src/notification.ts";
@@ -273,20 +275,78 @@ function firstString(...values: unknown[]): string | undefined {
   return values.find((value): value is string => typeof value === "string" && value.trim() !== "")?.trim();
 }
 
-/** Fetches the raw gateway catalog; throws only on transport/shape failures (HTTP, auth, non-Codex payload). */
-export async function fetchCatalog(baseUrl: string, apiKey: string, signal?: AbortSignal): Promise<unknown[]> {
+type PluginProxySnapshot = Readonly<{ fixedProxy?: string; error?: never } | { error: string; fixedProxy?: never }>;
+
+async function readPluginConfig(): Promise<string | undefined> {
+  try {
+    return await readFile(join(getAgentDir(), PLUGIN_CONFIG_FILE), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new MetadataConfigError(PLUGIN_CONFIG_FILE, "could not read configuration file");
+  }
+}
+
+async function readPluginProxySnapshot(): Promise<PluginProxySnapshot> {
+  try {
+    return { fixedProxy: parseFixedProxyConfig(await readPluginConfig()) };
+  } catch (error) {
+    const reason = error instanceof MetadataConfigError ? error.message : "could not determine proxy configuration";
+    return { error: `Proxy configuration: ${reason}` };
+  }
+}
+
+function blockedGatewayStream(model: GatewayModel, snapshot?: PluginProxySnapshot): piAI.AssistantMessageEventStream | undefined {
+  if (!snapshot?.error) return undefined;
+  const stream = piAI.createAssistantMessageEventStream();
+  stream.push({ type: "error", reason: "error", error: {
+    role: "assistant",
+    content: [],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: {
+      input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "error",
+    errorMessage: snapshot.error,
+    timestamp: Date.now(),
+  } });
+  return stream;
+}
+
+/** Fetches the raw gateway catalog after checking the loaded proxy configuration. */
+export async function fetchCatalog(
+  baseUrl: string, apiKey: string, signal?: AbortSignal, proxySnapshot?: PluginProxySnapshot,
+): Promise<unknown[]> {
+  if (proxySnapshot?.error) throw new Error(proxySnapshot.error);
+  const fixedProxy = proxySnapshot?.fixedProxy;
+  const send = fixedProxy === undefined ? fetch : createEnvironmentProxyFetch(fetch, undefined, fixedProxy);
   const url = new URL(`${baseUrl}/models`);
   url.searchParams.set("client_version", VERSION);
-  const response = await fetch(url, {
+  const response = await send(url, {
     headers: { Authorization: `Bearer ${apiKey}` },
     signal,
+  }).catch((error) => {
+    if (fixedProxy === undefined) throw error;
+    signal?.throwIfAborted();
+    throw new Error("Model discovery request through the configured proxy failed");
   });
   if (!response.ok) {
+    // A proxy response may echo authentication information.
+    if (fixedProxy !== undefined) throw new Error(`Model discovery failed: HTTP ${response.status}`);
     const body = (await response.text().catch(() => "")).replace(/\s+/g, " ").trim().slice(0, 160);
     const safeBody = apiKey ? body.split(apiKey).join("[REDACTED]") : body;
     throw new Error(`Model discovery failed: HTTP ${response.status}${safeBody ? `: ${safeBody}` : ""}`);
   }
-  const payload: unknown = await response.json();
+  const payload: unknown = await response.json().catch((error) => {
+    if (fixedProxy === undefined) throw error;
+    signal?.throwIfAborted();
+    throw new Error("Model discovery did not return valid JSON");
+  });
+  if (fixedProxy !== undefined && catalogReflectsProxyCredentials(payload, fixedProxy)) {
+    throw new Error("Model discovery returned proxy authentication information");
+  }
   const entries =
     typeof payload === "object" && payload !== null
       ? ((payload as { models?: unknown; data?: unknown }).models ?? (payload as { data?: unknown }).data)
@@ -342,7 +402,6 @@ export async function fetchModels(
   return mapCatalog(await fetchCatalog(baseUrl, apiKey, signal), baseUrl, resolveMetadata);
 }
 
-const METADATA_CONFIG_FILE = "openai-api-extension.yaml";
 /** Record sources the Pi plugin registers: `@self` = the model's upstream row. */
 const PI_RECORD_SOURCES = ["@self"] as const;
 
@@ -371,15 +430,7 @@ export async function enrichCatalog(
   signal: AbortSignal | undefined,
   deps?: Parameters<typeof compileCatalogInWorker>[2],
 ): Promise<CatalogEnrichment> {
-  let text: string | undefined;
-  try {
-    text = await readFile(join(getAgentDir(), METADATA_CONFIG_FILE), "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw new MetadataConfigError(METADATA_CONFIG_FILE, errorMessage(error));
-    }
-  }
-  const config = parseMetadataConfig(text, { recordSources: PI_RECORD_SOURCES });
+  const config = parsePluginMetadataConfig(await readPluginConfig(), { recordSources: PI_RECORD_SOURCES });
   // Validate identity and filter non-chat entries first so an embedding
   // model's conflicting creator can't block chat-model compilation.
   const chatEntries: { entry: unknown; id: string }[] = [];
@@ -534,8 +585,9 @@ export async function fetchEnrichedCatalog(
   apiKey: string,
   signal: AbortSignal | undefined,
   deps?: Parameters<typeof compileCatalogInWorker>[2],
+  proxySnapshot?: PluginProxySnapshot,
 ): Promise<CatalogEnrichment> {
-  return enrichCatalog(await fetchCatalog(baseUrl, apiKey, signal), baseUrl, signal, deps);
+  return enrichCatalog(await fetchCatalog(baseUrl, apiKey, signal, proxySnapshot), baseUrl, signal, deps);
 }
 
 function credentialBaseUrl(credential: ApiKeyCredential | undefined): string | undefined {
@@ -567,6 +619,7 @@ async function resolveConnection(
 function apiKeyAuth(
   onValidated: (baseUrl: string, apiKey: string, models: readonly GatewayModel[]) => void,
   deps?: Parameters<typeof compileCatalogInWorker>[2],
+  proxySnapshot?: PluginProxySnapshot,
 ): ApiKeyAuth {
   return {
     name: `${PROVIDER_NAME} connection`,
@@ -587,7 +640,7 @@ function apiKeyAuth(
       if (!apiKey) throw new Error(formatPluginOutput("Gateway API key cannot be empty"));
 
       interaction.notify({ type: "progress", message: formatPluginOutput("Validating connection...") });
-      const entries = await fetchCatalog(baseUrl, apiKey, interaction.signal).catch((error) => {
+      const entries = await fetchCatalog(baseUrl, apiKey, interaction.signal, proxySnapshot).catch((error) => {
         interaction.signal.throwIfAborted();
         throw new Error(formatPluginOutput(errorMessage(error), [apiKey]), { cause: error });
       });
@@ -630,6 +683,30 @@ function apiKeyAuth(
   };
 }
 
+function fixedProxyCredentials(proxy: string) {
+  const { username, password } = new URL(proxy);
+  if (!username && !password) return undefined;
+  const user = decodeURIComponent(username);
+  const pass = decodeURIComponent(password);
+  return { basicToken: Buffer.from(`${user}:${pass}`).toString("base64"), username, password, user, pass };
+}
+
+function catalogReflectsProxyCredentials(payload: unknown, proxy: string): boolean {
+  const credentials = fixedProxyCredentials(proxy);
+  if (!credentials) return false;
+  const json = JSON.stringify(payload) ?? "";
+  if (json.includes(proxy.replace(/\/$/, ""))) return true;
+  for (const [, token] of json.matchAll(/\bBasic[ \t]+([A-Za-z0-9+/]+=*)/gi)) {
+    if (token === credentials.basicToken) return true;
+  }
+  return false;
+}
+
+function fixedProxyErrorSecrets(proxy: string): string[] {
+  const credentials = fixedProxyCredentials(proxy);
+  return [proxy, proxy.replace(/\/$/, ""), ...Object.values(credentials ?? {})];
+}
+
 export function createOpenAIApiProvider(
   initialModels: readonly GatewayModel[] = [],
   onCatalogError?: (message: string) => void,
@@ -639,6 +716,7 @@ export function createOpenAIApiProvider(
    *  notes) so the caller can suppress only repeats of the previous report. */
   onCatalogNotes?: (notes: readonly string[], warnings: readonly string[]) => void,
   metadataDeps?: Parameters<typeof compileCatalogInWorker>[2],
+  proxySnapshot?: PluginProxySnapshot,
 ): Provider<"openai-responses"> {
   let models = initialModels;
   let initialModelsPublished = false;
@@ -652,10 +730,12 @@ export function createOpenAIApiProvider(
     reason: replaySupported ? "bridge_owns_transport" : "host_unsupported",
     configuredTransport: transport ?? "auto",
   });
+  const fixedProxy = proxySnapshot?.fixedProxy;
+  const proxySecrets = fixedProxy === undefined ? [] : fixedProxyErrorSecrets(fixedProxy);
   const bridgeOptions = (model: GatewayModel, context: Context, options: CheckpointOptions, ancestry: ResponseAncestryState) => {
     const raw = Object.hasOwn(options, "responseCheckpointExclude") ? options.responseCheckpointExclude : getRawCheckpointExclude();
     const mode = Object.hasOwn(options, "responseCheckpointMode") ? options.responseCheckpointMode : getRawCheckpointMode();
-    return { ...options, responseAncestry: ancestry, checkpoints: {
+    return { ...options, fixedProxy, responseAncestry: ancestry, checkpoints: {
       enabled: checkpointsEnabled(model, { ...options, responseCheckpointMode: mode }, raw),
       candidate: checkpointCandidate(context),
       encodeOutput: (output: piAI.AssistantMessage) => encodeCheckpointOutput(api, model, context, output),
@@ -682,7 +762,7 @@ export function createOpenAIApiProvider(
     auth: {
       apiKey: apiKeyAuth((baseUrl, apiKey, validatedModels) => {
         validatedLogin = { baseUrl, apiKey, models: validatedModels, checkedAt: Date.now() };
-      }, metadataDeps),
+      }, metadataDeps, proxySnapshot),
     },
     getModels: () => models,
     refreshModels: async (context: RefreshModelsContext) => {
@@ -720,7 +800,7 @@ export function createOpenAIApiProvider(
       const apiKey = context.credential.key;
       if (!baseUrl || !apiKey) return;
       try {
-        const { models: refreshed, notes, warnings } = await fetchEnrichedCatalog(baseUrl, apiKey, context.signal, metadataDeps);
+        const { models: refreshed, notes, warnings } = await fetchEnrichedCatalog(baseUrl, apiKey, context.signal, metadataDeps, proxySnapshot);
         if (context.signal.aborted) return;
         // Report only after the publish is accepted: an aborted or superseded
         // refresh must not surface notes for a catalog that never went live.
@@ -746,6 +826,8 @@ export function createOpenAIApiProvider(
       }
     },
     stream: (model, context, options) => {
+      const blocked = blockedGatewayStream(model, proxySnapshot);
+      if (blocked) return blocked;
       options = { ...options, transport: options?.transport ?? "auto" };
       const ancestry = responseAncestry(context);
       const filteredContext = { ...context, messages: dropEmptyMessages(context.messages) };
@@ -759,10 +841,12 @@ export function createOpenAIApiProvider(
         onProviderStreamEvent: providerEventHook(bridge, options) };
       return redactAssistantStream(
         wrapResponsesWebSocketStream(api.stream(model, requestContext, sdkOptions), bridge, replay),
-        options.apiKey,
+        ...proxySecrets, options.apiKey,
       );
     },
     streamSimple: (model, context, options) => {
+      const blocked = blockedGatewayStream(model, proxySnapshot);
+      if (blocked) return blocked;
       options = { ...options, transport: options?.transport ?? "auto" };
       const ancestry = responseAncestry(context);
       const filteredContext = { ...context, messages: dropEmptyMessages(context.messages) };
@@ -775,7 +859,7 @@ export function createOpenAIApiProvider(
         onProviderStreamEvent: providerEventHook(bridge, options) };
       return redactAssistantStream(
         wrapResponsesWebSocketStream(api.streamSimple(model, requestContext, sdkOptions), bridge, replay),
-        options.apiKey,
+        ...proxySecrets, options.apiKey,
       );
     },
   };
@@ -786,6 +870,7 @@ export default async function (pi: ExtensionAPI, dependencies: {
   metadataCommands?: MetadataCommandOptions;
   metadataCompile?: Parameters<typeof compileCatalogInWorker>[2];
 } = {}): Promise<void> {
+  const proxySnapshot = await readPluginProxySnapshot();
   const packageCommands = createMetadataCommands(dependencies.metadataCommands);
   pi.on("context", (event, ctx) => {
     const messages = adoptResponseAncestry(event.messages, ctx.sessionManager);
@@ -848,7 +933,9 @@ export default async function (pi: ExtensionAPI, dependencies: {
       }
 
       try {
-        const { models, notes, warnings } = await fetchEnrichedCatalog(baseUrl, apiKey, AbortSignal.timeout(CONNECTION_TIMEOUT_MS), dependencies.metadataCompile);
+        const { models, notes, warnings } = await fetchEnrichedCatalog(
+          baseUrl, apiKey, AbortSignal.timeout(CONNECTION_TIMEOUT_MS), dependencies.metadataCompile, proxySnapshot,
+        );
         notifyPlugin(ctx, [
           ...lines,
           "Connection: ✓ connected; API key valid",
@@ -892,14 +979,8 @@ export default async function (pi: ExtensionAPI, dependencies: {
       let text: string;
       let failed = false;
       try {
-        const entries = await fetchCatalog(baseUrl, apiKey, AbortSignal.timeout(CONNECTION_TIMEOUT_MS));
-        let yaml: string | undefined;
-        try {
-          yaml = await readFile(join(getAgentDir(), METADATA_CONFIG_FILE), "utf8");
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        }
-        const config = parseMetadataConfig(yaml, { recordSources: PI_RECORD_SOURCES });
+        const entries = await fetchCatalog(baseUrl, apiKey, AbortSignal.timeout(CONNECTION_TIMEOUT_MS), proxySnapshot);
+        const config = parsePluginMetadataConfig(await readPluginConfig(), { recordSources: PI_RECORD_SOURCES });
         const publicIds = entries.flatMap((entry) => {
           if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return [];
           const row = entry as UpstreamModel;
@@ -964,5 +1045,5 @@ export default async function (pi: ExtensionAPI, dependencies: {
     } catch {
       return "declared"; // Unreadable mode must not widen eligibility.
     }
-  }, reportCatalogNotes, dependencies.metadataCompile));
+  }, reportCatalogNotes, dependencies.metadataCompile, proxySnapshot));
 }

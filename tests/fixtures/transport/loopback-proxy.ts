@@ -28,6 +28,15 @@ export async function listen(server: Server, protocol = "http") {
 	};
 }
 
+export function conflictingProxyEnv(proxy: string) {
+	return {
+		HTTP_PROXY: proxy, HTTPS_PROXY: proxy, WS_PROXY: proxy, WSS_PROXY: proxy, ALL_PROXY: proxy,
+		http_proxy: proxy, https_proxy: proxy, ws_proxy: proxy, wss_proxy: proxy, all_proxy: proxy,
+		npm_config_proxy: proxy, npm_config_http_proxy: proxy, npm_config_https_proxy: proxy,
+		NO_PROXY: "*", no_proxy: "*", npm_config_no_proxy: "*", npm_config_noproxy: "*",
+	};
+}
+
 export async function startHttpProxy(secure = false) {
 	const forwarded: Array<{ url: string; authorization?: string }> = [];
 	const tunnels: string[] = [];

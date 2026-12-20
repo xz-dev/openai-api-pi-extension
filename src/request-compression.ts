@@ -19,7 +19,11 @@ export const {
   transportLabel,
 } = compression;
 
-export function createResponsesHttpFetch(fetchImpl?: typeof globalThis.fetch, env?: Readonly<Record<string, string | undefined>>): typeof globalThis.fetch {
+export function createResponsesHttpFetch(
+  fetchImpl?: typeof globalThis.fetch,
+  env?: Readonly<Record<string, string | undefined>>,
+  fixedProxy?: string,
+): typeof globalThis.fetch {
   // Route inside the selected encoder so every send keeps its dispatcher and response encoding state.
-  return compressionFetch(shared.createEnvironmentProxyFetch(fetchImpl, env));
+  return compressionFetch(shared.createEnvironmentProxyFetch(fetchImpl, env, fixedProxy));
 }

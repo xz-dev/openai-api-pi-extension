@@ -9,6 +9,7 @@ import {
   type AuthPrompt,
 } from "@earendil-works/pi-ai";
 import { createOpenAIApiProvider } from "../index.ts";
+import { conflictingProxyEnv, listen, startHttpProxy } from "./fixtures/transport/loopback-proxy.ts";
 import { readJsonBody } from "./fixtures/wire-decode.ts";
 import { OUTPUT_PREFIX } from "../src/notification.ts";
 
@@ -395,8 +396,8 @@ test("refresh abort reaches the catalog request without publishing partial state
 // via PI_CODING_AGENT_DIR; source endpoints are intercepted at globalThis.fetch
 // by URL so production source endpoints and config path are exercised.
 
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SourceTables } from "../src/model-metadata.ts";
@@ -478,25 +479,30 @@ test("refresh enriches models through the shared metadata path", async () => {
   assert.deepEqual(hits, {}, "enrichment must not hit any metadata endpoint");
 });
 
-test("offline restore reads no config and hits no metadata source", async () => {
-  const { hits } = metadataEnv("chain: [\"models.dev/@creator/api_key\"]");
+test("extension registration and offline restore do not make requests with a fixed proxy configured", async () => {
+  const { hits } = metadataEnv('proxy: "socks5h://127.0.0.1:1"\nchain: ["models.dev/@creator/api_key"]');
+  const server = await gateway("fresh-model");
+  const { provider } = await loadExtension({ metadataCompile: currentDeps });
+  assert.deepEqual(provider.getModels(), []);
+  assert.deepEqual(server.requests, [], "registration must not fetch the gateway catalog");
   const credentials = new InMemoryCredentialStore();
   const modelsStore = new InMemoryModelsStore();
   await credentials.modify(PROVIDER, async () => ({
-    type: "api_key", key: "test-key", env: { [BASE_URL_ENV]: "http://127.0.0.1:1/v1" },
+    type: "api_key", key: "test-key", env: { [BASE_URL_ENV]: server.baseUrl },
   }));
   await modelsStore.write(PROVIDER, { models: [{
     id: "stored-model", name: "stored-model", provider: PROVIDER, api: "openai-responses",
-    baseUrl: "http://127.0.0.1:1/v1", reasoning: false, input: ["text"],
+    baseUrl: server.baseUrl, reasoning: false, input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 64000, maxTokens: 8192,
   }] });
   const models = createModels({ credentials, modelsStore, authContext: authContext() });
-  models.setProvider(createOpenAIApiProvider([], undefined, undefined, undefined, undefined, currentDeps));
+  models.setProvider(provider);
 
   const result = await models.refresh({ allowNetwork: false });
   assert.equal(result.errors.size, 0);
   assert.equal(models.getModel(PROVIDER, "stored-model")?.contextWindow, 64000);
-  assert.deepEqual(hits, {}, "offline must not fetch metadata");
+  assert.deepEqual(server.requests, [], "offline restore must not fetch the gateway catalog");
+  assert.deepEqual(hits, {}, "offline restore must not fetch metadata");
 });
 
 test("invalid metadata config blocks the new catalog, keeps the old one, and is not an auth error", async () => {
@@ -573,12 +579,13 @@ test("degraded sites report through the note callback, not the error callback", 
   assert.ok(!errors.some((m) => /models\.dev.*unavailable/i.test(m)), "error callback stays error-only");
 });
 
-test("login saves the validated key and reports a metadata config error, not an auth failure", async () => {
+test("registered login saves the validated key when only model rules are invalid", async () => {
   const gatewayServer = await gateway("login-meta-model", "test-key");
   metadataEnv("chain: not-a-list");
   const credentials = new InMemoryCredentialStore();
   const models = createModels({ credentials, authContext: authContext() });
-  models.setProvider(createOpenAIApiProvider([], undefined, undefined, undefined, undefined, currentDeps));
+  const { provider } = await loadExtension({ metadataCompile: currentDeps });
+  models.setProvider(provider);
   const notifications: string[] = [];
   let promptCount = 0;
 
@@ -594,6 +601,8 @@ test("login saves the validated key and reports a metadata config error, not an 
   const note = notifications.find((message) => /metadata config/i.test(message));
   assert.ok(note, "config error must surface as metadata config, not catalog unusable");
   assert.doesNotMatch(note, /not usable|invalid api key/i);
+  assert.equal(gatewayServer.requests.length, 1, "model rules must not prevent gateway validation");
+  assert.deepEqual(provider.getModels(), []);
 });
 
 test("cancelled login during enrichment never publishes or persists its catalog", async () => {
@@ -781,6 +790,163 @@ function refreshContext(credential: { key: string; baseUrl: string }, published:
     signal: new AbortController().signal,
   };
 }
+
+for (const { label, yaml, reason } of [
+  { label: "unreadable config", yaml: undefined, reason: /openai-api-extension\.yaml: could not read configuration file/ },
+  { label: "invalid YAML", yaml: 'proxy: "http://proxyUser:privatePassword@localhost', reason: /line 1: invalid YAML/ },
+  { label: "invalid proxy URL", yaml: 'proxy: "pac+http://proxyUser:privatePassword@localhost/a.pac"', reason: /proxy: expected a fixed/ },
+]) {
+  test(`registered provider keeps its offline catalog and blocks all gateway I/O for ${label}`, async () => {
+    const { hits } = metadataEnv(yaml);
+    const configFile = join(process.env.PI_CODING_AGENT_DIR!, "openai-api-extension.yaml");
+    if (yaml === undefined) mkdirSync(configFile);
+    const server = await gateway("fresh-model");
+    const { provider, commands, handlers } = await loadExtension({ metadataCompile: currentDeps });
+    // Repair the file after registration; the running provider still has its original snapshot.
+    await rm(configFile, { recursive: true });
+    writeFileSync(configFile, "chain: [\"@self\"]");
+    const modelsStore = new InMemoryModelsStore();
+    const credentials = new InMemoryCredentialStore();
+    await credentials.modify(PROVIDER, async () => ({
+      type: "api_key", key: "test-key", env: { [BASE_URL_ENV]: server.baseUrl },
+    }));
+    const stored = { models: [{
+      id: "stored-model", name: "stored-model", provider: PROVIDER, api: "openai-responses" as const,
+      baseUrl: server.baseUrl, reasoning: false, input: ["text"] as ("text" | "image")[],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 64000, maxTokens: 8192,
+    }] };
+    await modelsStore.write(PROVIDER, stored);
+    const models = createModels({ credentials, modelsStore, authContext: authContext() });
+    models.setProvider(provider);
+    const notices: { message: string; type?: string }[] = [];
+    const ctx = {
+      ...notifyContext(true, notices),
+      modelRegistry: { getProviderAuth: async () => ({ auth: { baseUrl: server.baseUrl, apiKey: "test-key" } }) },
+    };
+    await handlers.get("session_start")?.({}, ctx);
+    const assertSafe = (message: string) => {
+      assert.match(message, reason);
+      assert.doesNotMatch(message, /proxyUser|privatePassword|localhost|test-key/);
+    };
+
+    assert.equal((await models.refresh({ allowNetwork: false })).errors.size, 0);
+    assert.deepEqual(provider.getModels(), stored.models);
+    const failed = await models.refresh({ allowNetwork: true });
+    assertSafe(failed.errors.get(PROVIDER)?.message ?? "");
+    assert.deepEqual(provider.getModels(), stored.models);
+    assert.deepEqual(await modelsStore.read(PROVIDER), stored);
+    const answers = [server.baseUrl, "test-key"];
+    await assert.rejects(models.login(PROVIDER, "api_key", { prompt: async () => answers.shift()!, notify: () => {} }), (error: Error) => {
+      assertSafe(error.message);
+      if (error.cause instanceof Error) assertSafe(error.cause.message);
+      return true;
+    });
+
+    await commands.get("provider-info")!.handler("", ctx as never);
+    assert.equal(notices.at(-1)?.type, "error");
+    assert.match(notices.at(-1)?.message ?? "", /Connection: ✗ failed/);
+    assertSafe(notices.at(-1)?.message ?? "");
+    for (const stream of [provider.stream, provider.streamSimple]) {
+      const result = await stream!(stored.models[0], { messages: [] }, { apiKey: "test-key" }).result();
+      assert.equal(result.stopReason, "error");
+      assertSafe(result.errorMessage ?? "");
+    }
+    assert.deepEqual(server.requests, []);
+    assert.deepEqual(hits, {});
+  });
+}
+
+test("registered login, refresh and catalog diagnostics send /models via the YAML proxy", { timeout: 10_000 }, async (t) => {
+  const fixed = await startHttpProxy();
+  const processProxy = await startHttpProxy();
+  const providerProxy = await startHttpProxy();
+  t.after(fixed.close);
+  t.after(processProxy.close);
+  t.after(providerProxy.close);
+  const originalEnv = process.env;
+  process.env = { ...originalEnv, ...conflictingProxyEnv(processProxy.url) };
+  t.after(() => { process.env = originalEnv; });
+  metadataEnv(`proxy: ${JSON.stringify(fixed.url)}\nchain: ["@self"]`);
+  const server = await gateway("proxy-catalog");
+  const { provider, commands } = await loadExtension({ metadataCompile: currentDeps });
+  const modelsStore = new InMemoryModelsStore();
+  const models = createModels({ modelsStore, authContext: authContext(conflictingProxyEnv(providerProxy.url)) });
+  models.setProvider(provider);
+  const answers = [server.baseUrl, "test-key"];
+  const credential = await models.login(PROVIDER, "api_key", { prompt: async () => answers.shift()!, notify: () => {} });
+  assert.equal(fixed.forwarded.length, 1, "login validated through the fixed proxy");
+  assert.deepEqual(credential, { type: "api_key", key: "test-key", env: { [BASE_URL_ENV]: server.baseUrl } });
+  assert.equal((await models.refresh({ allowNetwork: true })).errors.size, 0);
+  assert.equal(fixed.forwarded.length, 2, "refresh sent its own proxied request");
+  assert.equal((await modelsStore.read(PROVIDER))?.models[0]?.id, "proxy-catalog");
+
+  const notices: { message: string; type?: string }[] = [];
+  const ctx = {
+    ...notifyContext(true, notices),
+    modelRegistry: { getProviderAuth: async () => ({ auth: { baseUrl: server.baseUrl, apiKey: "test-key" } }) },
+  };
+  await commands.get("provider-info")!.handler("", ctx as never);
+  assert.match(notices.at(-1)?.message ?? "", /Connection: ✓ connected; API key valid/);
+  assert.equal(fixed.forwarded.length, 3, "provider-info used the same proxy");
+  await commands.get("provider-metadata")!.handler("", ctx as never);
+  assert.equal(notices.at(-1)?.type, "info");
+  const file = notices.at(-1)!.message.slice(OUTPUT_PREFIX.length + 1);
+  assert.match(file, /^\/.*metadata-compile\.txt$/);
+  t.after(() => rm(join(file, ".."), { recursive: true, force: true }));
+  assert.match(await readFile(file, "utf8"), /proxy-catalog/);
+  assert.equal(server.requests.length, 4, "no direct or duplicate gateway requests");
+  assert.deepEqual(fixed.forwarded.map(({ url }) => new URL(url).pathname), Array(4).fill("/v1/models"));
+  for (const other of [processProxy, providerProxy]) {
+    assert.deepEqual(other.forwarded, []);
+    assert.deepEqual(other.tunnels, []);
+  }
+});
+
+test("fixed proxy rejects reflected Basic credentials and proxy URLs before catalog enrichment", { timeout: 10_000 }, async (t) => {
+  const seen: (string | undefined)[] = [];
+  let reflected: "basic" | "url" | undefined;
+  const proxy = await listen(createServer((request, response) => {
+    const authorization = request.headers["proxy-authorization"];
+    seen.push(authorization);
+    const slug = reflected === "basic" ? authorization : reflected === "url" ? proxyUrl.href : "up-model";
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ models: [{ slug, context_window: 64000, max_tokens: 8192 }] }));
+  }));
+  t.after(proxy.close);
+  const proxyUrl = new URL(proxy.url);
+  proxyUrl.username = "u";
+  proxyUrl.password = "p";
+  metadataEnv(`proxy: ${JSON.stringify(proxyUrl.href)}\nchain: ["@self"]`);
+  let enrichments = 0;
+  const { provider, handlers } = await loadExtension({ metadataCompile: { loadTables: async () => {
+    enrichments++;
+    return FIXTURE_TABLES;
+  } } });
+  const notices: { message: string; type?: string }[] = [];
+  await handlers.get("session_start")?.({}, notifyContext(true, notices));
+  const credentials = new InMemoryCredentialStore();
+  const modelsStore = new InMemoryModelsStore();
+  await credentials.modify(PROVIDER, async () => ({
+    type: "api_key", key: "test-key", env: { [BASE_URL_ENV]: "http://proxy-only.invalid/v1" },
+  }));
+  const models = createModels({ credentials, modelsStore, authContext: authContext() });
+  models.setProvider(provider);
+  assert.equal((await models.refresh({ allowNetwork: true })).errors.size, 0, "ordinary names containing u or p remain valid");
+  const stored = await modelsStore.read(PROVIDER);
+  assert.equal(stored?.models[0]?.id, "up-model");
+  assert.equal(enrichments, 1);
+
+  for (const mode of ["basic", "url"] as const) {
+    reflected = mode;
+    const failure = await models.refresh({ allowNetwork: true });
+    assert.equal(failure.errors.get(PROVIDER)?.message, "Model discovery returned proxy authentication information");
+    assert.equal(notices.at(-1)?.message, `${OUTPUT_PREFIX} Model discovery returned proxy authentication information`);
+    assert.equal(enrichments, 1);
+    assert.deepEqual(await modelsStore.read(PROVIDER), stored);
+    assert.deepEqual(provider.getModels().map(({ id }) => id), ["up-model"]);
+  }
+  assert.deepEqual(seen, Array(3).fill(`Basic ${Buffer.from("u:p").toString("base64")}`));
+});
 
 test("provider-info prefixes configured and unconfigured connection results", async () => {
   metadataEnv(undefined);

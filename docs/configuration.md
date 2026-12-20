@@ -1,7 +1,7 @@
 # Configuration
 
-Credentials, base URL, catalog refresh, and per-model overrides for the
-`openai-api-extension` provider.
+Credentials, base URL, catalog refresh, proxy routing, and per-model overrides
+for the `openai-api-extension` provider.
 
 The extension registers a complete Pi-native provider. Pi owns credentials,
 model refresh, persistence, offline restore, cancellation, and request-time
@@ -37,6 +37,30 @@ export OPENAI_API_EXTENSION_API_KEY="sk-..."
 > The dedicated `OPENAI_API_EXTENSION_*` prefix avoids colliding with the
 > official OpenAI provider's environment variables.
 
+## Plugin proxy
+
+To route only this extension's gateway traffic through a fixed proxy, add the
+optional top-level `proxy` key to `openai-api-extension.yaml` in your Pi agent
+directory (`~/.pi/agent` by default). This can be the entire file or sit alongside
+your existing model metadata rules:
+
+```yaml
+proxy: "http://127.0.0.1:7890"
+```
+
+Use a fixed URL with a scheme and host: `http://`, `https://`, `socks://`,
+`socks4://`, `socks4a://`, `socks5://`, or `socks5h://`. PAC URLs are not
+supported for this key. If the URL contains a username or password, the YAML
+stores it in plain text. Restrict the file to your account (for example,
+`chmod 600 ~/.pi/agent/openai-api-extension.yaml` on Unix).
+
+The extension reads the proxy setting when it loads. After adding or changing
+it, run `/reload` if Pi discovers the extension automatically, or restart Pi.
+To turn off the fixed proxy, delete the `proxy` key and reload or restart; do
+not set it to an empty string or `null`. New requests then return to their
+previous routing behavior, which may still use an environment proxy.
+See [fixed proxy routing](transports.md#fixed-proxy) for what it covers.
+
 ## First refresh and offline behavior
 
 With env-based or stored `/login` credentials, no discovery runs at startup:
@@ -48,12 +72,13 @@ initial discovery and whenever you want to force an update. If discovery
 fails, Pi retains the last persisted catalog; offline startup restores it
 without network access.
 
-`/login` is not blocked by catalog quality: only connection failures
-(unreachable gateway, invalid API key, non-models payload) fail login. If the
-gateway connects but the catalog is unusable, the key is saved and the problem
-is reported where it belongs — model-list refresh. Pi's `/model` overlay only
-names the provider; catalog and metadata diagnostics surface as transient
-native notifications (or stderr without a UI) — never as session entries.
+`/login` is not blocked by catalog quality: an invalid proxy configuration or
+a failed gateway validation (unreachable gateway, invalid API key, non-models
+payload) fails login. If the gateway connects but the catalog is unusable, the
+key is saved and the problem is reported where it belongs — model-list refresh.
+Pi's `/model` overlay only names the provider; catalog and metadata diagnostics
+surface as transient native notifications (or stderr without a UI) — never as
+session entries.
 
 ## Per-model overrides
 

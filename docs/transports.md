@@ -41,19 +41,38 @@ public `fetch` injection point; it does not copy Pi's Responses protocol code.
 [Provider entry](../index.ts) explicitly selects SSE **inside the SDK**, so newer
 hosts cannot bypass the [bridge](../src/responses-websocket-fetch.ts) with a second
 native WebSocket planner. The bridge keeps the caller's requested transport.
-Only explicit `sse` keeps the direct HTTP path and hard-disables checkpoints.
+Explicit `sse` uses HTTP without attempting WebSocket and hard-disables
+checkpoints.
 Where the host exposes `onTransport(transport, model)`, bridge requests report
 `WS/full`, `WS/continuation`, or actual fallback `SSE`, never the internal SSE
 parser mode. Continuation labels describe the sent parent reference, not a
 server cache hit. Observer failures do not retry inference.
 
+## Fixed proxy
+
+When the top-level [`proxy` key](configuration.md#plugin-proxy) is set, every
+gateway request from this extension uses that proxy: `/login` validation,
+catalog refresh, `/provider-info`, the catalog fetch for `/provider-metadata`,
+and Responses HTTP/SSE and WS/WSS from both `stream` and `streamSimple`.
+Redirects, retries, reconnects, and permitted WebSocket-to-SSE fallback all
+keep the same proxy. If the configuration is invalid or the proxy fails, the
+extension reports an error rather than switching to another proxy or connecting
+directly.
+
+The fixed proxy ignores all process and provider-scoped proxy and bypass
+settings, including `NO_PROXY=*`, lowercase spellings, npm aliases, and
+protocol-specific settings. It does not change process variables or global
+network settings, or affect other providers, extensions, or the metadata
+package manager.
+
 ## Environment proxies
 
-The extension honors proxy settings for Responses HTTP/SSE and WebSocket on
-Windows, macOS and Linux. Set variables before starting Pi, or pass a
-provider-scoped `env` when calling the provider programmatically. Scoped aliases
-are tried before process aliases of the same priority group; lowercase wins
-when both spellings of an alias are set. Empty values fall back to other aliases.
+Without a fixed proxy, the extension honors the following environment settings
+for Responses HTTP/SSE and WebSocket on Windows, macOS and Linux. Set variables
+before starting Pi, or pass a provider-scoped `env` when calling the provider
+programmatically. Scoped aliases are tried before process aliases of the same
+priority group; lowercase wins when both spellings of an alias are set. Empty
+values fall back to other aliases.
 
 | Destination | Settings in order (also lowercase) |
 | --- | --- |
@@ -87,10 +106,11 @@ socket. For a private CA, configure Node's trust store (for example,
 `NODE_EXTRA_CA_CERTS`) before starting Pi rather than disabling certificate
 verification.
 
-The extension does not patch global fetch or agents. Caller-provided fetch
-remains the final HTTP sender and must forward the `init.dispatcher` option to
-Node fetch to use the configured proxy. A cached WebSocket is not reused when
-the selected proxy changes.
+Neither proxy mode patches global fetch or agents. For programmatic Responses
+calls, a caller-provided fetch remains the final HTTP sender and must forward
+`init.dispatcher` to Node fetch. If it drops the dispatcher, the extension
+cannot enforce either proxy route. A cached WebSocket is not reused when the
+selected proxy changes.
 
 ## Credentials on the wire
 

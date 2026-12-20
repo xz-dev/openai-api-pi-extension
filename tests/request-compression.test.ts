@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 import { createServer, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
-import { afterEach, test } from "node:test";
+import { afterEach, test, type TestContext } from "node:test";
 import { WebSocketServer } from "ws";
-import { createOpenAIApiProvider } from "../index.ts";
-import { listen, loopbackTls, startHttpProxy } from "./fixtures/transport/loopback-proxy.ts";
-import { closeResponsesWebSockets } from "../src/responses-websocket-fetch.ts";
+import extension, { createOpenAIApiProvider } from "../index.ts";
+import { conflictingProxyEnv, listen, loopbackTls, startHttpProxy } from "./fixtures/transport/loopback-proxy.ts";
+import { createResponsesHttpFetch } from "../src/request-compression.ts";
+import { closeResponsesWebSockets, createResponsesWebSocketBridge } from "../src/responses-websocket-fetch.ts";
 import { readJsonBody } from "./fixtures/wire-decode.ts";
 
 const servers: Array<Server | WebSocketServer> = [];
@@ -160,6 +164,199 @@ for (const [secure, setting] of [[false, "ws_proxy"], [true, "WSS_PROXY"], [true
     assertUpload(frames[0]);
   });
 }
+
+test("Responses transport adapters use the fixed proxy before reading environment routes", { timeout: 5_000 }, async (t) => {
+  let gets = 0;
+  const server = createServer((_request, response) => { gets++; response.end("fixed route"); });
+  const wss = new WebSocketServer({ server });
+  const origin = await listen(server);
+  t.after(async () => {
+    await origin.close();
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+  });
+  let frames = 0;
+  wss.on("connection", (socket) => socket.on("message", () => {
+    frames++;
+    for (const event of sseEvents("resp_fixed_adapter")) socket.send(JSON.stringify(event));
+  }));
+  const fixed = await startHttpProxy();
+  const processProxy = await startHttpProxy();
+  const scopedProxy = await startHttpProxy();
+  t.after(fixed.close);
+  t.after(processProxy.close);
+  t.after(scopedProxy.close);
+  const originalEnv = process.env;
+  process.env = { ...originalEnv, ...conflictingProxyEnv(processProxy.url) };
+  t.after(() => { process.env = originalEnv; });
+  const env = conflictingProxyEnv(scopedProxy.url);
+
+  const get = createResponsesHttpFetch(undefined, env, fixed.url);
+  assert.equal(await (await get(`${origin.url}/proof`)).text(), "fixed route");
+  const bridge = createResponsesWebSocketBridge(model(`${origin.url}/v1`), {
+    apiKey: "compress-key", transport: "websocket", env, fixedProxy: fixed.url,
+  });
+  const response = await bridge.fetch(`${origin.url}/v1/responses`, {
+    method: "POST", body: JSON.stringify({ model: "mock-gpt", input: [], stream: true }),
+  });
+  assert.match(await response.text(), /resp_fixed_adapter/);
+  assert.equal(gets, 1);
+  assert.equal(frames, 1);
+  assert.deepEqual(fixed.forwarded.map(({ url }) => url), [`${origin.url}/proof`]);
+  assert.deepEqual(fixed.tunnels, [new URL(origin.url).host]);
+  for (const other of [processProxy, scopedProxy]) {
+    assert.deepEqual(other.forwarded, []);
+    assert.deepEqual(other.tunnels, []);
+  }
+});
+
+async function registeredProxyProvider(t: TestContext) {
+  const fixed = await startHttpProxy();
+  const processProxy = await startHttpProxy();
+  const scopedProxy = await startHttpProxy();
+  t.after(fixed.close);
+  t.after(processProxy.close);
+  t.after(scopedProxy.close);
+  const dir = await mkdtemp(join(tmpdir(), "plugin-fixed-proxy-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const proxyUrl = new URL(fixed.url);
+  proxyUrl.username = "fixture-proxy-user";
+  proxyUrl.password = "fixture proxy secret";
+  await writeFile(join(dir, "openai-api-extension.yaml"), `proxy: ${JSON.stringify(proxyUrl.href)}\n`);
+  const originalEnv = process.env;
+  process.env = { ...originalEnv, ...conflictingProxyEnv(processProxy.url), PI_CODING_AGENT_DIR: dir };
+  t.after(() => { process.env = originalEnv; });
+  let provider: ReturnType<typeof createOpenAIApiProvider> | undefined;
+  await extension({ on() {}, registerCommand() {}, registerProvider(value: typeof provider) { provider = value; } } as never);
+  assert.ok(provider);
+  return { provider, fixed, proxyUrl, env: conflictingProxyEnv(scopedProxy.url), assertNoAlternates() {
+    for (const other of [processProxy, scopedProxy]) {
+      assert.deepEqual(other.forwarded, []);
+      assert.deepEqual(other.tunnels, []);
+    }
+  } };
+}
+
+test("registered stream and streamSimple use the YAML proxy for compressed SSE redirects, WS and WSS", { timeout: 10_000 }, async (t) => {
+  const { provider, fixed, env, assertNoAlternates } = await registeredProxyProvider(t);
+  const originalCa = getCACertificates("default");
+  setDefaultCACertificates([loopbackTls.cert, ...originalCa]);
+  t.after(() => setDefaultCACertificates(originalCa));
+  const uploads: Array<{ url: string | undefined; encoding: string | undefined; body: unknown }> = [];
+  const capture: import("node:http").RequestListener = async (request, response) => {
+    uploads.push({ url: request.url, encoding: request.headers["content-encoding"], body: await readJsonBody(request) });
+    if (request.url === "/v1/responses") {
+      response.writeHead(307, { location: `${target.url}/redirected` }).end();
+      return;
+    }
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    for (const event of sseEvents("resp_fixed_redirect")) response.write(`data: ${JSON.stringify(event)}\n\n`);
+    response.end("data: [DONE]\n\n");
+  };
+  const redirect = await listen(createServer(capture));
+  const target = await listen(createServer(capture));
+  t.after(redirect.close);
+  t.after(target.close);
+  const context = { messages: [{ role: "user" as const, content: BIG, timestamp: 1 }] };
+  const options = { apiKey: "compress-key", env };
+  for (const stream of [provider.stream, provider.streamSimple]) {
+    const output = await stream(model(`${redirect.url}/v1`), context, { ...options, transport: "sse" }).result();
+    assert.equal(output.stopReason, "stop", output.errorMessage);
+  }
+  assert.deepEqual(uploads.map(({ url, encoding }) => [url, encoding]), [
+    ["/v1/responses", "zstd"], ["/redirected", "zstd"], ["/v1/responses", "zstd"], ["/redirected", "zstd"],
+  ]);
+  for (const { body } of uploads) assertUpload(body);
+  assert.deepEqual(fixed.forwarded.map(({ url }) => url), [
+    `${redirect.url}/v1/responses`, `${target.url}/redirected`, `${redirect.url}/v1/responses`, `${target.url}/redirected`,
+  ]);
+
+  const authorities: string[] = [];
+  for (const secure of [false, true]) {
+    const server = secure ? createHttpsServer(loopbackTls) : createServer();
+    const wss = new WebSocketServer({ server, perMessageDeflate: true });
+    const origin = await listen(server, secure ? "https" : "http");
+    t.after(async () => {
+      await origin.close();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    });
+    let upgrades = 0;
+    const frames: unknown[] = [];
+    wss.on("connection", (socket, request) => {
+      upgrades++;
+      assert.equal(request.headers["content-encoding"], undefined);
+      assert.match(socket.extensions, /permessage-deflate/);
+      socket.on("message", (raw) => {
+        frames.push(JSON.parse(String(raw)));
+        for (const event of sseEvents(`resp_fixed_ws_${frames.length}`)) socket.send(JSON.stringify(event));
+      });
+    });
+    for (const stream of [provider.stream, provider.streamSimple]) {
+      const output = await stream(model(`${origin.url}/v1`), context, { ...options, transport: "websocket" }).result();
+      assert.equal(output.stopReason, "stop", output.errorMessage);
+    }
+    assert.equal(upgrades, 2);
+    assert.equal(frames.length, 2);
+    for (const body of frames) assertUpload(body);
+    authorities.push(new URL(origin.url).host, new URL(origin.url).host);
+  }
+  assert.deepEqual(fixed.tunnels, authorities);
+  assertNoAlternates();
+});
+
+test("fixed-proxy auto fallback uploads once, without replay after WS output or cancellation", { timeout: 10_000 }, async (t) => {
+  const { provider, fixed, proxyUrl, env, assertNoAlternates } = await registeredProxyProvider(t);
+  const uploads: string[] = [];
+  const server = createServer(async (request, response) => {
+    uploads.push(request.url!);
+    assert.equal(request.headers["content-encoding"], "zstd");
+    assertUpload(await readJsonBody(request));
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    for (const event of sseEvents("resp_fixed_auto")) response.write(`data: ${JSON.stringify(event)}\n\n`);
+    response.end("data: [DONE]\n\n");
+  });
+  const wss = new WebSocketServer({ noServer: true });
+  const origin = await listen(server);
+  t.after(async () => {
+    await origin.close();
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+  });
+  const { promise: cancelling, resolve: onCancelling } = Promise.withResolvers<void>();
+  const upgrades: string[] = [];
+  server.on("upgrade", (request, socket, head) => {
+    upgrades.push(request.url!);
+    if (request.url === "/fallback/responses") socket.end("HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\n\r\n");
+    else if (request.url === "/cancel/responses") onCancelling();
+    else wss.handleUpgrade(request, socket, head, (ws) => {
+      ws.on("message", (raw) => {
+        assertUpload(JSON.parse(String(raw)));
+        for (const event of sseEvents("resp_fixed_started").slice(0, 3)) ws.send(JSON.stringify(event));
+        ws.send(JSON.stringify({ type: "error", error: { code: "server_error", message:
+          `failed after output: ${proxyUrl.href}, ${proxyUrl.username}, ${decodeURIComponent(proxyUrl.password)}` } }));
+      });
+    });
+  });
+  const context = { messages: [{ role: "user" as const, content: BIG, timestamp: 1 }] };
+  const options = { apiKey: "compress-key", env, transport: "auto" as const, maxRetries: 0 };
+  const run = (path: string, signal?: AbortSignal) => provider.stream(
+    model(`${origin.url}/${path}`), context, { ...options, signal },
+  ).result();
+  const fallback = await run("fallback");
+  assert.equal(fallback.stopReason, "stop", fallback.errorMessage);
+  const started = await run("started");
+  assert.equal(started.stopReason, "error", started.errorMessage);
+  assert.match(started.errorMessage ?? "", /failed after output/);
+  assert.doesNotMatch(started.errorMessage ?? "", /fixture-proxy-user|fixture proxy secret|fixture%20proxy%20secret/);
+  const controller = new AbortController();
+  const cancelled = run("cancel", controller.signal);
+  await cancelling;
+  controller.abort();
+  assert.equal((await cancelled).stopReason, "aborted");
+  assert.deepEqual(upgrades, ["/fallback/responses", "/started/responses", "/cancel/responses"]);
+  assert.deepEqual(uploads, ["/fallback/responses"]);
+  assert.deepEqual(fixed.tunnels, Array(3).fill(new URL(origin.url).host));
+  assert.deepEqual(fixed.forwarded.map(({ url }) => url), [`${origin.url}/fallback/responses`]);
+  assertNoAlternates();
+});
 
 // auto -> SSE fallback path goes through the same wrapped final sender.
 for (const acceptedEncoding of ["zstd", "gzip", undefined]) {

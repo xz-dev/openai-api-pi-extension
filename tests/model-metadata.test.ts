@@ -13,7 +13,8 @@ import {
   type CompiledModel,
   type SourceTables,
 } from "../src/model-metadata.ts";
-import { parseMetadataConfig } from "../src/metadata-config.ts";
+import { parseMetadataConfig, parseMetadataConfigValue } from "../src/metadata-config.ts";
+import { parseFixedProxyConfig, parsePluginMetadataConfig } from "../src/plugin-config.ts";
 import { matchRules, modelGlobMatches } from "../src/metadata-glob.ts";
 
 const cfg = (overrides: Record<string, unknown> = {}) => ({ warnings: [], ...overrides });
@@ -74,6 +75,86 @@ test("parseMetadataConfig: missing file yields empty config", () => {
   const parsed = parseMetadataConfig(undefined);
   assert.deepEqual(parsed.warnings, []);
   assert.equal(parsed.chain, undefined);
+});
+
+test("parseFixedProxyConfig: fixed HTTP(S) and SOCKS URLs stay out of model metadata", () => {
+  const modelYaml = `unknown_root: &limit 200000
+models:
+  - match: "proxy/*"
+    chain: ["@self"]
+    unknown_rule: true
+    overrides:
+      contextWindow: *limit
+`;
+  const metadata = parseMetadataConfig(modelYaml);
+  assert.deepEqual(metadata.warnings, ["unknown_root", "models[0].unknown_rule"]);
+  assert.deepEqual(metadata.models?.[0].overrides, { contextWindow: 200000 });
+  for (const absent of [undefined, "", "  \n", "# plugin settings", modelYaml]) {
+    assert.equal(parseFixedProxyConfig(absent), undefined);
+  }
+  for (const scheme of ["http", "https", "socks", "socks4", "socks4a", "socks5", "socks5h"]) {
+    const proxy = `${scheme}://proxyUser:privatePassword@[::1]:1080`;
+    const yaml = `proxy: ${JSON.stringify(proxy)}\n${modelYaml}`;
+    assert.equal(parseFixedProxyConfig(yaml), new URL(proxy).href);
+    assert.deepEqual(parsePluginMetadataConfig(yaml), metadata);
+  }
+  assert.equal(parseFixedProxyConfig("proxy: http://localhost"), "http://localhost/");
+  assert.equal(parseFixedProxyConfig("proxy: http://user:secret%20text@[::1]:80"), "http://user:secret%20text@[::1]/");
+});
+
+test("plugin config rejects non-mapping YAML roots rather than ignoring proxy settings", () => {
+  for (const yaml of ["!!omap\n- proxy: http://127.0.0.1:1", "!!set {proxy}"]) {
+    for (const parse of [parseFixedProxyConfig, parsePluginMetadataConfig, parseMetadataConfig]) {
+      assert.throws(() => parse(yaml), { message: "openai-api-extension.yaml: expected a top-level mapping" });
+    }
+  }
+  const nullPrototype = Object.assign(Object.create(null), { chain: ["@self"] });
+  assert.deepEqual(parseMetadataConfigValue(nullPrototype).chain, ["@self"]);
+});
+
+test("plugin config rejects invalid proxy URLs without exposing values", () => {
+  for (const value of [
+    "", '""', '"  "', "null", "true", "42", "[]", "{}", "localhost:1080", "http:///localhost",
+    "socks5h://", "http://user:privatePassword@", '"http://localhost:"', "socks4://localhost:0",
+    "http://user:privatePassword@localhost:65536", "https://localhost:nope", "http://user:%ZZ@localhost",
+    "ftp://localhost", "pac+http://user:privatePassword@localhost/proxy.pac",
+    ...["http://lo\ncalhost", "http://localhost ", "http://localhost\\path", "http://localhost\x7f"].map((url) => JSON.stringify(url)),
+  ]) {
+    for (const parse of [parseFixedProxyConfig, parsePluginMetadataConfig]) {
+      assert.throws(() => parse(`proxy: ${value}`), (error: unknown) => {
+        assert.ok(error instanceof MetadataConfigError, value);
+        assert.equal(error.path, "proxy");
+        assert.doesNotMatch(error.message, /localhost|privatePassword/);
+        assert.equal(error.cause, undefined);
+        return true;
+      });
+    }
+  }
+});
+
+test("plugin and core config redact YAML diagnostics and credential-bearing aliases", () => {
+  const proxy = "http://proxyUser:privatePassword@localhost";
+  const cases = [
+    [`proxy: ${proxy}\nproxy: socks://localhost`, /line 2: duplicate YAML mapping key/],
+    [`proxy: \"${proxy}`, /line 1: invalid YAML/],
+    [`proxy: ${proxy}\nmodels: [*privatePassword]`, /openai-api-extension.yaml: invalid YAML document/],
+    [`proxy: &p ${proxy}\nmodels: [{match: m, overrides: {name: *p}}]`, /proxy: .*anchors or aliases/],
+    [`value: &p ${proxy}\nproxy: *p\nmodels: [{match: m, overrides: {name: *p}}]`, /proxy: .*anchors or aliases/],
+    [`key: &k proxy\n*k : &p ${proxy}\nmodels: [{match: m, overrides: {name: *p}}]`, /proxy: .*anchors or aliases/],
+    [`&root\nproxy: ${proxy}\nmodels: [{match: m, overrides: {config: *root}}]`, /proxy: .*anchors or aliases/],
+  ] as const;
+  for (const [yaml, expected] of cases) {
+    for (const parse of [parseFixedProxyConfig, parsePluginMetadataConfig, parseMetadataConfig]) {
+      assert.throws(() => parse(yaml), (error: unknown) => {
+        assert.ok(error instanceof MetadataConfigError);
+        assert.match(error.message, expected);
+        assert.doesNotMatch(error.message, /proxyUser|privatePassword|localhost/);
+        assert.equal(error.cause, undefined);
+        return true;
+      });
+    }
+  }
+  assert.equal(parseFixedProxyConfig("value: &p http://localhost\nproxy: *p"), "http://localhost/");
 });
 
 test("parseMetadataConfig: valid config with chain, @self and ordered rules", () => {

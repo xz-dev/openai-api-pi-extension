@@ -81,6 +81,7 @@ type BridgeOptions = Pick<
   "apiKey" | "cacheRetention" | "fetch" | "sessionId" | "signal" | "timeoutMs" | "transport" | "websocketConnectTimeoutMs"
 > & {
   env?: Readonly<Record<string, string | undefined>>;
+  fixedProxy?: string;
   headers?: SimpleStreamOptions["headers"];
   responseAncestry?: ResponseAncestryState;
   checkpoints?: {
@@ -517,7 +518,7 @@ export function createResponsesWebSocketBridge(
   if (url?.protocol === "http:") url.protocol = "ws:";
   const options: RoutedBridgeOptions = {
     ...suppliedOptions,
-    websocketProxy: url && resolveEnvironmentProxy(url, suppliedOptions.env),
+    websocketProxy: suppliedOptions.fixedProxy ?? (url && resolveEnvironmentProxy(url, suppliedOptions.env)),
   };
   let pending: Pending | undefined;
   let wireAncestry = options.responseAncestry ?? "legacy";
@@ -537,7 +538,7 @@ export function createResponsesWebSocketBridge(
   };
   let connectionLimitRetried = false;
   // Compression applies only at the real HTTP send; WS/JSON bridge input stays raw.
-  const fallbackFetch = createResponsesHttpFetch(options.fetch, options.env);
+  const fallbackFetch = createResponsesHttpFetch(options.fetch, options.env, options.fixedProxy);
   const statusKey = transportKey(model.baseUrl, options.sessionId);
   // Both recovery policies bind to effective wire identity, never an unused API key.
   let checkpointKey = statusKey;
@@ -1148,14 +1149,15 @@ export function wrapResponsesWebSocketStream(
 
 export function redactAssistantStream(
   source: AssistantMessageEventStream,
-  secret: string | undefined,
+  ...secrets: (string | undefined)[]
 ): AssistantMessageEventStream {
-  if (!secret) return source;
+  const values = secrets.filter((secret): secret is string => Boolean(secret));
+  if (values.length === 0) return source;
   const target = createAssistantMessageEventStream();
   void (async () => {
     for await (const event of source) {
       if (event.type === "error" && event.error.errorMessage) {
-        event.error.errorMessage = event.error.errorMessage.split(secret).join("[REDACTED]");
+        for (const value of values) event.error.errorMessage = event.error.errorMessage.split(value).join("[REDACTED]");
       }
       target.push(event);
     }

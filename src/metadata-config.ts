@@ -4,7 +4,7 @@
  * builtins (bare package specifiers do not resolve inside a Worker in the
  * Bun-compiled Pi host). The worker never imports this module.
  */
-import { parseDocument } from "yaml";
+import { isAlias, isMap, isScalar, parseDocument } from "yaml";
 
 import { compileModelPattern } from "./metadata-glob.ts";
 import {
@@ -29,7 +29,8 @@ const LEGACY_ROOT_FIELDS: Readonly<Record<string, string>> = {
   fill_missing_only:
     "delete it and place @self in `chain` instead: external entries before @self replace the old `false`, @self before external entries replaces the old `true`",
 };
-const KNOWN_ROOT_KEYS = new Set(["chain", "models", "include_models"]);
+export const PLUGIN_CONFIG_FILE = "openai-api-extension.yaml";
+const KNOWN_ROOT_KEYS = new Set(["chain", "models", "include_models", "proxy"]);
 const KNOWN_RULE_KEYS = new Set(["match", "chain", "overrides"]);
 // Every removed field errors at rule level too — same migration hints as root.
 const LEGACY_RULE_FIELDS: Readonly<Record<string, string>> = LEGACY_ROOT_FIELDS;
@@ -44,6 +45,14 @@ export type MetadataConfigOptions = {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function configRoot(value: unknown, path = PLUGIN_CONFIG_FILE): Record<string, unknown> {
+  const root = value ?? {};
+  if (!isRecord(root) || (Object.getPrototypeOf(root) !== Object.prototype && Object.getPrototypeOf(root) !== null)) {
+    throw new MetadataConfigError(path, "expected a top-level mapping");
+  }
+  return root;
 }
 
 type Ctx = { at: (path: string) => string; recordSources: readonly string[] };
@@ -129,8 +138,7 @@ export function parseMetadataConfigValue(value: unknown, options: MetadataConfig
   const prefix = options.pathPrefix;
   const ctx: Ctx = { at: (path) => (prefix ? `${prefix}.${path}` : path), recordSources };
   const warnings: string[] = [];
-  const root = value ?? {};
-  if (!isRecord(root)) throw new MetadataConfigError(prefix ?? "openai-api-extension.yaml", "expected a top-level mapping");
+  const root = configRoot(value, prefix);
 
   // Legacy fields fail before unknown-field warnings so the migration hint is
   // the first thing the user sees.
@@ -169,24 +177,48 @@ export function parseMetadataConfigValue(value: unknown, options: MetadataConfig
  * Parses openai-api-extension.yaml. Missing/empty content yields an empty
  * config; invalid YAML, duplicate keys, invalid known values and every legacy
  * field raise MetadataConfigError. Unknown non-legacy fields are ignored and
- * reported once in `warnings`.
+ * reported once in `warnings`. Proxy URL validation belongs to the plugin.
  */
 export function parseMetadataConfig(yamlText: string | undefined, options: MetadataConfigOptions = {}): MetadataConfig {
-  if (yamlText === undefined || yamlText.trim() === "") return parseMetadataConfigValue(undefined, options);
-  let root: unknown;
+  return parseMetadataConfigValue(parseConfigYaml(yamlText, options.pathPrefix), options);
+}
+
+export function parseConfigYaml(text: string | undefined, pathPrefix?: string): Record<string, unknown> {
+  if (!text?.trim()) return {};
+  const proxyPath = pathPrefix ? `${pathPrefix}.proxy` : "proxy";
   try {
-    const doc = parseDocument(yamlText);
-    if (doc.errors.length > 0) {
-      const first = doc.errors[0];
+    // Parser/serializer diagnostics may contain source snippets or anchor names.
+    const doc = parseDocument(text, { logLevel: "silent" });
+    const first = doc.errors[0];
+    if (first) {
       throw new MetadataConfigError(
         `line ${first.linePos?.[0]?.line ?? "?"}`,
-        first.message.split("\n")[0] ?? "invalid YAML",
+        first.code === "DUPLICATE_KEY" ? "duplicate YAML mapping key" : "invalid YAML",
       );
     }
-    root = doc.toJS();
+    let hasProxy = false;
+    if (isMap(doc.contents)) {
+      for (const { key, value } of doc.contents.items) {
+        const name = isAlias(key) ? key.resolve(doc) : key;
+        if (!isScalar(name) || name.value !== "proxy") continue;
+        if (hasProxy) throw new MetadataConfigError(proxyPath, "duplicate YAML mapping key");
+        hasProxy = true;
+        const scalar = isAlias(value) ? value.resolve(doc) : value;
+        if (isScalar(scalar) && typeof scalar.value === "string" && (isAlias(value) || scalar.anchor || doc.contents.anchor)) {
+          const url = URL.parse(scalar.value);
+          if (url && (url.username || url.password)) {
+            throw new MetadataConfigError(proxyPath, "a proxy URL with credentials cannot use YAML anchors or aliases");
+          }
+        }
+      }
+    }
+    const root: unknown = doc.toJS();
+    if (!hasProxy && isRecord(root) && Object.hasOwn(root, "proxy")) {
+      throw new MetadataConfigError(proxyPath, "set the proxy URL directly at the top level");
+    }
+    return configRoot(root, pathPrefix);
   } catch (error) {
     if (error instanceof MetadataConfigError) throw error;
-    throw new MetadataConfigError("openai-api-extension.yaml", error instanceof Error ? error.message : String(error));
+    throw new MetadataConfigError(PLUGIN_CONFIG_FILE, "invalid YAML document");
   }
-  return parseMetadataConfigValue(root, options);
 }
