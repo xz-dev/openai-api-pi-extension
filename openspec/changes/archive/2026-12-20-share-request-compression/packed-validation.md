@@ -36,7 +36,9 @@ unshare --user --map-root-user --net sh -c \
 
 图索引仅作导航：插件索引为 2026-10-26 快速索引，测试排除、桥接文件未验证；直接核对 `index.ts:755,771` → `src/responses-websocket-fetch.ts:525` → `src/request-compression.ts`。Pi 的 2026-12-15T13:18:32Z 索引指向基线三个 helper，仍有未解析的 `Map.get`/`getBuiltinModule`；验证依据是本地 worktree 的薄重导出、供应商调用和兼容测试，不是图的完整性声明。
 
-## 发布准备（不发布）
+## 早期 registry 方案（已由 Git SHA 取代）
+
+以下是当时的候选审计与预案，不是当前安装、发布或回退步骤。最终分发方式见 [设计中的迁移计划](design.md#migration-plan)。
 
 已解包检查上述两个候选（`publication-audit.log`）：`@xz-dev/ai-transport@0.1.0` 包含 ESM 和对应 `.d.ts`，无运行依赖或 Pi peer。`openai-api-pi-extension@0.2.0` 保留安装名和 `./index.ts` 加载入口，依赖 `@xz-dev/ai-transport@^0.1.0`；两个宿主 peer 均为 `^0.84.2 || ^1.0.0`。`0.84.2`、`1.8.0`、`1.10.0` 均满足声明范围。两个 tarball 的依赖声明无 `file:`、`workspace:` 或其他本地路径，没有 bundled dependencies、内嵌 `node_modules` 或 `pi-ai`；插件中的 pi-ai 仅为 peer。工作区开发链接不是发布内容。
 

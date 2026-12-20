@@ -10,7 +10,7 @@
 
 ## Decisions
 
-1. 本仓 `packages/transport` 独立发布 ESM 与类型声明，暂名 `@xz-dev/ai-transport`。插件保持根包和现有安装名。用普通兼容 semver 依赖和锁文件，不发布本地路径。独立包而非插件子路径，避免 pi-ai 反向安装插件及其 peer。无需引入新构建框架。
+1. `@xz-dev/ai-transport` 的源码、测试、ESM 和类型声明由 `xz-dev/pi-extension-utils` 的 `ai-transport` 分支维护。插件安装名不变，`package.json` 与 `package-lock.json` 固定同一完整 Git SHA，不跟踪浮动分支，不依赖本地 workspace、子模块或 registry 发版。独立包避免 pi-ai 反向安装插件及其 peer。
 2. 从配对仓的 `packages/ai/src/utils/{request-compression,websocket-compression}.ts` 迁入策略及对应测试，仅从 `event-stream.ts` 提取标签映射和格式化。保留来源和许可。哈希、取消等待只用平台能力及最小必要逻辑，不带入 checkpoint 或事件流模块。沿用动态 zlib 加载、运行时编码可用性、并发探测、凭据隔离和现有重发界限。通用契约测试只维护一份。
 3. `src/request-compression.ts` 通过命名空间检查 `createRequestCompressionFetch`、`getRequestCompressionEncoding`、`getWebSocketCompressionPolicy`、`getWebSocketCompressionEncoding`、`transportLabel`。五者完整时整组使用宿主，否则整组使用包；不能把写入响应 WeakMap 的函数与另一实例的读取函数混用。选择发生在发送前，不因运行错误切换实现。即使插件与宿主各安装一份包，完整宿主也只有一份活跃状态。
 4. 保留 `stream`、`streamSimple` 对宿主请求构造、转换和事件解析的委托。只在最终 HTTP 发送包装调用方 fetch，WS 由现有 SDK 协商。避免逐字段重建上游请求。若上游增加原生压缩，先用同一契约验证注入路径、禁止双压缩，再收缩适配层；不靠版本猜测或追踪内部源码。
@@ -21,8 +21,8 @@
 
 - 重发可能重复推理 → 以迁移前探测用例锁定请求次数，不新增重试层。
 - 源码测试掩盖漏打包或加载器差异 → 以无预加载的干净打包安装验收，覆盖原生 ESM 与扩展加载器。
-- 包名或发布权限不可用 → 发布前确认；先用本地 tarball 在隔离目录验证两仓，不把临时路径写入发布物。
+- Git 依赖不可访问或缺少构建产物 → 验证固定提交可匿名获取、干净安装后可直接加载 ESM 和声明，不依赖开发工具或本地链接。
 
 ## Migration Plan
 
-先产出传输包候选并交给 `consume-shared-request-compression` 联测。确认可安装后先发布共享包，再独立升级两端。旧 fork 仍可提供完整能力。回退时固定上一已验证的共享包并重建插件；原版不得退回硬依赖 fork 的入口。发布需另行授权。
+初期在本仓 `packages/transport` 生成候选 tarball，与 `consume-shared-request-compression` 联测。插件提交 `10d112e` 切换为公开 Git 依赖，`986620c` 适配 npm 12，`314c3f2` 将固定代理能力锁定到 `c498c21024873f935fd14c957761672e22d5f471`。后续先验证共享提交，再由消费者独立更新清单和锁文件，运行 `npm ci`、`npm run check` 和回环验证。回退时一起还原兼容的插件代码和依赖锁，不单独降级传输包以免失去固定代理隔离。

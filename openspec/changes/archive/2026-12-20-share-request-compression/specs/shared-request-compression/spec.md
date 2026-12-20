@@ -42,7 +42,7 @@
 
 ### Requirement: HTTP 和 WebSocket 支持环境代理
 
-传输包 MUST 依目标协议选择 HTTP、HTTPS、SOCKS4/4a/5/5h 或 PAC 代理，并应用大小写环境变量、npm 配置、ProviderEnv 和 `NO_PROXY`；不得修改全局 fetch、agent 或环境变量。压缩仍只应用于实际 HTTP 发送，WS 仍通过 SDK 协商压缩。
+未显式指定固定代理时，传输包 MUST 依目标协议选择 HTTP、HTTPS、SOCKS4/4a/5/5h 或 PAC 代理，并应用大小写环境变量、npm 配置、ProviderEnv 和 `NO_PROXY`；不得修改全局 fetch、agent 或环境变量。压缩仍只应用于实际 HTTP 发送，WS 仍通过 SDK 协商压缩。
 
 #### Scenario: 代理与不代理的本地目标
 - **WHEN** 回环代理收到 HTTP、HTTPS 或 WS 请求，`NO_PROXY` 列出另一个目标
