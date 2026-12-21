@@ -43,7 +43,7 @@ import {
   type ModelSelection,
 } from "./src/model-metadata.ts";
 import { PLUGIN_CONFIG_FILE } from "./src/metadata-config.ts";
-import { parseFixedProxyConfig, parsePluginMetadataConfig } from "./src/plugin-config.ts";
+import { loadProxyConfig, parsePluginMetadataConfig } from "./src/plugin-config.ts";
 import { selectModels } from "./src/metadata-glob.ts";
 import { renderCompiledCatalog } from "./src/metadata-view.ts";
 import { formatPluginOutput, notifyPlugin } from "./src/notification.ts";
@@ -275,7 +275,7 @@ function firstString(...values: unknown[]): string | undefined {
   return values.find((value): value is string => typeof value === "string" && value.trim() !== "")?.trim();
 }
 
-type PluginProxySnapshot = Readonly<{ fixedProxy?: string; error?: never } | { error: string; fixedProxy?: never }>;
+type PluginProxySnapshot = Readonly<{ proxyCa?: string } & ({ fixedProxy?: string; error?: never } | { error: string; fixedProxy?: never })>;
 
 async function readPluginConfig(): Promise<string | undefined> {
   try {
@@ -288,7 +288,7 @@ async function readPluginConfig(): Promise<string | undefined> {
 
 async function readPluginProxySnapshot(): Promise<PluginProxySnapshot> {
   try {
-    return { fixedProxy: parseFixedProxyConfig(await readPluginConfig()) };
+    return await loadProxyConfig(await readPluginConfig(), getAgentDir());
   } catch (error) {
     const reason = error instanceof MetadataConfigError ? error.message : "could not determine proxy configuration";
     return { error: `Proxy configuration: ${reason}` };
@@ -321,7 +321,7 @@ export async function fetchCatalog(
 ): Promise<unknown[]> {
   if (proxySnapshot?.error) throw new Error(proxySnapshot.error);
   const fixedProxy = proxySnapshot?.fixedProxy;
-  const send = fixedProxy === undefined ? fetch : createEnvironmentProxyFetch(fetch, undefined, fixedProxy);
+  const send = fixedProxy === undefined ? fetch : createEnvironmentProxyFetch(fetch, undefined, fixedProxy, proxySnapshot?.proxyCa);
   const url = new URL(`${baseUrl}/models`);
   url.searchParams.set("client_version", VERSION);
   const response = await send(url, {
@@ -735,7 +735,7 @@ export function createOpenAIApiProvider(
   const bridgeOptions = (model: GatewayModel, context: Context, options: CheckpointOptions, ancestry: ResponseAncestryState) => {
     const raw = Object.hasOwn(options, "responseCheckpointExclude") ? options.responseCheckpointExclude : getRawCheckpointExclude();
     const mode = Object.hasOwn(options, "responseCheckpointMode") ? options.responseCheckpointMode : getRawCheckpointMode();
-    return { ...options, fixedProxy, responseAncestry: ancestry, checkpoints: {
+    return { ...options, fixedProxy, proxyCa: proxySnapshot?.proxyCa, responseAncestry: ancestry, checkpoints: {
       enabled: checkpointsEnabled(model, { ...options, responseCheckpointMode: mode }, raw),
       candidate: checkpointCandidate(context),
       encodeOutput: (output: piAI.AssistantMessage) => encodeCheckpointOutput(api, model, context, output),
@@ -923,6 +923,10 @@ export default async function (pi: ExtensionAPI, dependencies: {
         `Configured transport: ${transport}`,
         `Server: ${baseUrl ?? "not configured"}`,
       ];
+      if (proxySnapshot.fixedProxy) {
+        const { protocol, host } = new URL(proxySnapshot.fixedProxy);
+        lines.push(`Proxy: ${protocol}//${host}${proxySnapshot.proxyCa ? " (custom CA)" : ""}`);
+      }
       if (!baseUrl || !apiKey) {
         notifyPlugin(ctx, [
           ...lines,

@@ -102,7 +102,8 @@ evaluation includes the target port. A rejected CONNECT tries the next PAC
 candidate without sending origin credentials to the proxy. PAC setup has a
 10-second total deadline; an expired deadline does not start another candidate.
 Aborting fetch or reaching its PAC deadline closes a pending HTTP(S) CONNECT
-socket. For a private CA, configure Node's trust store (for example,
+socket. For a fixed HTTPS proxy, use a [proxy-specific CA](configuration.md#private-https-proxy-ca).
+For an environment proxy with a private CA, configure Node's trust store (for example,
 `NODE_EXTRA_CA_CERTS`) before starting Pi rather than disabling certificate
 verification.
 

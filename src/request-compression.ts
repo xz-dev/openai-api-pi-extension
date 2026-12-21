@@ -23,7 +23,8 @@ export function createResponsesHttpFetch(
   fetchImpl?: typeof globalThis.fetch,
   env?: Readonly<Record<string, string | undefined>>,
   fixedProxy?: string,
+  proxyCa?: string,
 ): typeof globalThis.fetch {
   // Route inside the selected encoder so every send keeps its dispatcher and response encoding state.
-  return compressionFetch(shared.createEnvironmentProxyFetch(fetchImpl, env, fixedProxy));
+  return compressionFetch(shared.createEnvironmentProxyFetch(fetchImpl, env, fixedProxy, proxyCa));
 }

@@ -54,12 +54,34 @@ supported for this key. If the URL contains a username or password, the YAML
 stores it in plain text. Restrict the file to your account (for example,
 `chmod 600 ~/.pi/agent/openai-api-extension.yaml` on Unix).
 
+`/provider-info` shows the fixed proxy scheme, host, port and whether a custom CA is loaded. It omits proxy credentials.
+
 The extension reads the proxy setting when it loads. After adding or changing
 it, run `/reload` if Pi discovers the extension automatically, or restart Pi.
-To turn off the fixed proxy, delete the `proxy` key and reload or restart; do
+To turn off the fixed proxy, delete `proxy` and its CA setting and reload or restart; do
 not set it to an empty string or `null`. New requests then return to their
 previous routing behavior, which may still use an environment proxy.
 See [fixed proxy routing](transports.md#fixed-proxy) for what it covers.
+
+### Private HTTPS proxy CA
+
+For a fixed `https://` proxy, choose **one** of these options:
+
+```yaml
+proxy: "https://proxy.example.com:4433"
+proxy_ca_file: "gateway-proxy-ca.pem"
+```
+
+Paths are absolute or relative to the YAML directory. On Windows, use forward
+slashes or single-quoted paths. To distribute a single YAML file, replace the
+`proxy_ca_file` line with `proxy_ca_base64: "..."`. Generate its value in
+PowerShell with `[Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path .\gateway-proxy-ca.pem).Path))`.
+
+Supply one CA certificate (PEM or DER), never a private key. The CA replaces
+trust roots only for the TLS connection to this proxy, including WebSocket
+and HTTP/SSE requests. It does not change gateway or process trust. Invalid
+settings block gateway traffic. Reload Pi after changing the file or YAML.
+The gateway URL and API key still come from `/login` or the environment.
 
 ## First refresh and offline behavior
 

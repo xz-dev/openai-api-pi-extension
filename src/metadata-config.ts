@@ -30,7 +30,7 @@ const LEGACY_ROOT_FIELDS: Readonly<Record<string, string>> = {
     "delete it and place @self in `chain` instead: external entries before @self replace the old `false`, @self before external entries replaces the old `true`",
 };
 export const PLUGIN_CONFIG_FILE = "openai-api-extension.yaml";
-const KNOWN_ROOT_KEYS = new Set(["chain", "models", "include_models", "proxy"]);
+const KNOWN_ROOT_KEYS = new Set(["chain", "models", "include_models", "proxy", "proxy_ca_file", "proxy_ca_base64"]);
 const KNOWN_RULE_KEYS = new Set(["match", "chain", "overrides"]);
 // Every removed field errors at rule level too — same migration hints as root.
 const LEGACY_RULE_FIELDS: Readonly<Record<string, string>> = LEGACY_ROOT_FIELDS;

@@ -888,6 +888,7 @@ test("registered login, refresh and catalog diagnostics send /models via the YAM
   await commands.get("provider-info")!.handler("", ctx as never);
   assert.match(notices.at(-1)?.message ?? "", /Connection: ✓ connected; API key valid/);
   assert.equal(fixed.forwarded.length, 3, "provider-info used the same proxy");
+  assert.ok(notices.at(-1)?.message.includes(`Proxy: ${new URL(fixed.url).origin}`));
   await commands.get("provider-metadata")!.handler("", ctx as never);
   assert.equal(notices.at(-1)?.type, "info");
   const file = notices.at(-1)!.message.slice(OUTPUT_PREFIX.length + 1);
@@ -948,6 +949,17 @@ test("fixed proxy rejects reflected Basic credentials and proxy URLs before cata
   assert.deepEqual(seen, Array(3).fill(`Basic ${Buffer.from("u:p").toString("base64")}`));
 });
 
+test("provider-info shows only the fixed proxy scheme and host, even without login", async () => {
+  metadataEnv('proxy: "https://private-user:private-secret@proxy.example:4433"');
+  const { commands } = await loadExtension();
+  const notices: { message: string; type?: string }[] = [];
+  await commands.get("provider-info")!.handler("", {
+    ...notifyContext(true, notices), modelRegistry: { getProviderAuth: async () => undefined },
+  } as never);
+  assert.match(notices[0].message, /Proxy: https:\/\/proxy\.example:4433\n/);
+  assert.doesNotMatch(notices[0].message, /private-user|private-secret/);
+});
+
 test("provider-info prefixes configured and unconfigured connection results", async () => {
   metadataEnv(undefined);
   const server = await gateway("info-prefix-model");
@@ -965,6 +977,7 @@ test("provider-info prefixes configured and unconfigured connection results", as
   assert.equal(notices[1]?.type, "info");
   assert.ok(notices.every((notice) => notice.message.startsWith(`${OUTPUT_PREFIX} `)));
   assert.ok(notices.every((notice) => !notice.message.includes("test-key")));
+  assert.ok(notices.every((notice) => !notice.message.includes("Proxy:")));
   assert.match(notices[1].message, /connected; API key valid/);
   assert.equal(appends(), 0);
 });
