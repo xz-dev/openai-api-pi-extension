@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { zstdDecompressSync } from "node:zlib";
+import { brotliCompressSync, deflateSync, gzipSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { createServer, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
@@ -56,6 +56,59 @@ function assertUpload(body: unknown) {
   assert.deepEqual((body as { input: unknown }).input,
     [{ role: "user", content: [{ type: "input_text", text: BIG }] }]);
 }
+
+// A gateway may implement just one response codec. Test the actual provider, not only zlib.
+for (const [codec, encode] of Object.entries({ gzip: gzipSync, deflate: deflateSync, br: brotliCompressSync, zstd: zstdCompressSync })) {
+  test(`SSE negotiates a ${codec}-only HTTP gateway when fetch can decode it`, async () => {
+    const offers: string[] = [];
+    const events = sseEvents("resp_download").map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n";
+    const http = createServer(async (req, res) => {
+      if (req.url === "/capability") {
+        res.setHeader("content-encoding", codec);
+        res.end(encode("probe"));
+        return;
+      }
+      await readJsonBody(req);
+      const offer = req.headers["accept-encoding"]?.toString() ?? "";
+      offers.push(offer);
+      res.setHeader("content-type", "text/event-stream");
+      if (offer.split(/,\s*/).includes(codec)) {
+        res.setHeader("content-encoding", codec);
+        res.end(encode(events));
+      } else res.end(events);
+    });
+    const origin = await listen(http);
+    try {
+      // Node 22 has zlib.zstdDecompress but its built-in fetch returns raw Zstd bytes.
+      const decodes = await (await fetch(`${origin.url}/capability`)).text() === "probe";
+      const result = await createOpenAIApiProvider().streamSimple(model(`${origin.url}/v1`),
+        { messages: [{ role: "user", content: BIG, timestamp: 1 }] },
+        { apiKey: "test", transport: "sse", maxRetries: 0 }).result();
+      assert.equal(result.stopReason, "stop", result.errorMessage);
+      assert.ok(result.content.some((c) => c.type === "text" && c.text === "ok"));
+      assert.equal(offers.length, 1);
+      assert.equal(offers[0].split(/,\s*/).includes(codec), decodes, `offer: ${offers[0]}`);
+    } finally { await origin.close(); }
+  });
+}
+
+test("SSE preserves a caller's explicit response encoding", async () => {
+  const offers: Array<string | undefined> = [];
+  const origin = await listen(createServer(async (req, res) => {
+    offers.push(req.headers["accept-encoding"]?.toString());
+    await readJsonBody(req);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    for (const event of sseEvents("resp_identity")) res.write(`data: ${JSON.stringify(event)}\n\n`);
+    res.end("data: [DONE]\n\n");
+  }));
+  try {
+    const result = await createOpenAIApiProvider().streamSimple(model(`${origin.url}/v1`),
+      { messages: [{ role: "user", content: BIG, timestamp: 1 }] },
+      { apiKey: "test", transport: "sse", headers: { "Accept-Encoding": "identity" } }).result();
+    assert.equal(result.stopReason, "stop", result.errorMessage);
+    assert.deepEqual(offers, ["identity"]);
+  } finally { await origin.close(); }
+});
 
 // Compress only at the final HTTP send.
 test("direct SSE request compresses the JSON body on the wire", async () => {
@@ -359,7 +412,8 @@ test("fixed-proxy auto fallback uploads once, without replay after WS output or 
 });
 
 // auto -> SSE fallback path goes through the same wrapped final sender.
-for (const acceptedEncoding of ["zstd", "gzip", undefined]) {
+const uploadCodecs = ["zstd", "gzip", "deflate", "br", undefined];
+for (const acceptedEncoding of uploadCodecs) {
 test(`auto SSE fallback labels the final upload encoding: ${acceptedEncoding ?? "identity"}`, async () => {
   const encodings: Array<string | undefined> = [];
   const labels: Array<string | undefined> = [];
@@ -393,10 +447,11 @@ test(`auto SSE fallback labels the final upload encoding: ${acceptedEncoding ?? 
   for (let i = 0; i < 3; i++) assert.equal((await ask()).stopReason, "error");
   const output = await ask();
   assert.equal(output.stopReason, "stop", output.errorMessage);
-  assert.deepEqual(encodings, acceptedEncoding === "zstd" ? ["zstd"]
-    : acceptedEncoding === "gzip" ? ["zstd", "gzip"] : ["zstd", "gzip", "deflate", "br", undefined]);
+  const index = uploadCodecs.indexOf(acceptedEncoding);
+  assert.deepEqual(encodings, uploadCodecs.slice(0, index + 1));
   assert.equal(generations, 1);
-  assert.deepEqual(labels, [acceptedEncoding === "zstd" ? "SSE Zstd" : acceptedEncoding === "gzip" ? "SSE gzip" : "SSE"]);
+  const expectedLabels = ["SSE Zstd", "SSE gzip", "SSE DEFLATE", "SSE Brotli", "SSE"];
+  assert.deepEqual(labels, [expectedLabels[index]]);
 });
 }
 
@@ -440,6 +495,7 @@ test("caller fetch sees compressed bytes at the final send", async () => {
       sessionId: "caller-fetch-compress",
       fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init);
+        assert.equal(request.headers.get("accept-encoding"), null);
         seen.push({ encoding: request.headers.get("content-encoding"), body: Buffer.from(await request.arrayBuffer()) });
         const message = { id: "msg_r", type: "message", role: "assistant", status: "completed",
           content: [{ type: "output_text", text: "ok", annotations: [] }] };

@@ -16,7 +16,7 @@ import {
 import { permitsFullHistory, recordResponseAncestry, responseHeaders, type ResponseAncestryState } from "./checkpoint-adapter.ts";
 import { createWebSocketProxyAgent, resolveEnvironmentProxy } from "@xz-dev/ai-transport";
 import { createResponsesHttpFetch, getRequestCompressionEncoding, getWebSocketCompressionEncoding,
-  getWebSocketCompressionPolicy, transportLabel } from "./request-compression.ts";
+  getWebSocketCompressionPolicy, negotiateSseResponse, transportLabel } from "./request-compression.ts";
 
 import { captureCheckpoint, hashCanonical, planCheckpoint, responseEventOutput, responseOutputItemsCapturable,
   type CheckpointCandidate, type ResponseCheckpoint } from "./response-checkpoints.ts";
@@ -632,6 +632,7 @@ export function createResponsesWebSocketBridge(
     }
     if (options.checkpoints?.enabled === true && body.store === true) delete body.store;
     const wireRequest = new Request(fallbackRequest, { body: JSON.stringify(body) });
+    if (!options.fetch) negotiateSseResponse(wireRequest);
     // Preserve the SDK's URL/init send shape for caller fetch and shared compression.
     const response = input === undefined ? await fallbackFetch(wireRequest)
       : await fallbackFetch(input, { ...init, headers: wireRequest.headers, body: JSON.stringify(body) });

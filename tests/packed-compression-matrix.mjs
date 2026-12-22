@@ -8,14 +8,21 @@ import { promisify } from "node:util";
 import { gunzipSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 
 const mode = process.argv[2];
-assert.ok(["transport", "sdk", "host", "stock", "old", "new", "legacy"].includes(mode));
-const plugin = ["stock", "old", "new", "legacy"].includes(mode);
+assert.ok(["transport", "sdk", "host", "stock", "old", "new", "legacy", "split"].includes(mode));
+const plugin = ["stock", "old", "new", "legacy", "split"].includes(mode);
 const packages = JSON.parse(await readFile("package-lock.json", "utf8")).packages;
 const pins = ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent", "@xz-dev/ai-transport", "openai-api-pi-extension"];
 for (const name of pins) {
   const matches = Object.keys(packages).filter((key) => key.endsWith(`/node_modules/${name}`) || key === `node_modules/${name}`);
   const installed = name === pins[0] ? mode !== "transport" : name === pins[1] ? plugin || mode === "host" : name === pins[2] || plugin;
-  assert.equal(matches.length, +installed, `installed copies of ${name}`);
+  if (mode === "split" && name === "@xz-dev/ai-transport") {
+    // A released fork and a newer plugin can pin distinct transports. The loaded
+    // plugin must still share the host's refusal cache and never double-encode.
+    assert.deepEqual(matches.sort(), [`node_modules/${name}`, `node_modules/openai-api-pi-extension/node_modules/${name}`]);
+    assert.notEqual(packages[matches[0]].resolved, packages[matches[1]].resolved);
+  } else {
+    assert.equal(matches.length, +installed, `installed copies of ${name}`);
+  }
 }
 console.log(mode, process.version, JSON.stringify(Object.fromEntries(pins.flatMap((name) => {
   const p = packages[`node_modules/${name}`];

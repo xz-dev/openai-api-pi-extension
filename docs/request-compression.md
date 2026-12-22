@@ -49,6 +49,19 @@ key); an unused API key cannot reset that policy. Missing response
 WebSocket application messages remain JSON. Gzip/zstd HTTP bodies are never sent
 as WebSocket application frames.
 
+## SSE response negotiation
+
+On Node's built-in fetch path, the extension advertises gzip, DEFLATE and
+Brotli for SSE downloads, including plain HTTP gateway URLs. It also offers
+Zstd when the bundled Undici version is at least 7.11 and Node has a Zstd
+decoder. Node 22's zlib can handle Zstd but its bundled fetch cannot.
+
+The gateway chooses a response encoding and may send an uncompressed stream.
+The extension preserves explicit `Accept-Encoding` headers and leaves negotiation
+to custom fetch implementations and runtimes without a bundled Undici version.
+This does not change the upload fallback order, WebSocket negotiation or the
+meaning of the Working label.
+
 ## See the active algorithm
 
 The default Working label appends one space and the algorithm: `SSE Zstd`,
