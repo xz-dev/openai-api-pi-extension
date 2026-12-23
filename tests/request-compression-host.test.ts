@@ -87,8 +87,10 @@ test("Responses SSE bridge uses the complete host encoder and its response label
     const uploads: Request[] = [];
     const labels: Array<string | undefined> = [];
     const reply = new Response("ok");
+    const phases: string[] = [];
     const bridge = createResponsesWebSocketBridge(model, {
       transport: "sse",
+      onRequestPhase: (phase, label) => { phases.push(`${label ?? "-"}: ${phase}`); },
       env: { NO_PROXY: "*" },
       fetch: async (input, init) => { uploads.push(new Request(input, init)); return reply; },
       onTransport: (label) => { labels.push(label); },
@@ -101,6 +103,7 @@ test("Responses SSE bridge uses the complete host encoder and its response label
     assert.equal(host.getRequestCompressionEncoding(response), "gzip");
     assert.equal(shared.getRequestCompressionEncoding(response), undefined);
     assert.deepEqual(labels, ["SSE host/gzip"]);
+    assert.deepEqual(phases, ["-: request", "SSE host/gzip: waiting", "SSE host/gzip: waiting output"]);
     assert.equal(uploads.length, 1);
     assert.equal(uploads[0].headers.get("content-encoding"), "gzip");
     assert.deepEqual(JSON.parse(gunzipSync(Buffer.from(await uploads[0].arrayBuffer())).toString()), payload);

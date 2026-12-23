@@ -14,6 +14,7 @@ import {
   type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import { permitsFullHistory, recordResponseAncestry, responseHeaders, type ResponseAncestryState } from "./checkpoint-adapter.ts";
+import { createRequestProgress, formatRequestPhase, type RequestPhaseObserver } from "@xz-dev/ai-transport/progress";
 import { createWebSocketProxyAgent, resolveEnvironmentProxy } from "@xz-dev/ai-transport";
 import { createResponsesHttpFetch, getRequestCompressionEncoding, getWebSocketCompressionEncoding,
   getWebSocketCompressionPolicy, negotiateSseResponse, transportLabel } from "./request-compression.ts";
@@ -76,6 +77,8 @@ type Pending = {
   onSent?: () => void;
 };
 
+export type RequestFooter = (sessionId: string | undefined, hostOwnsDisplay: boolean) => ((status?: string) => void) | undefined;
+
 type BridgeOptions = Pick<
   SimpleStreamOptions,
   "apiKey" | "cacheRetention" | "fetch" | "sessionId" | "signal" | "timeoutMs" | "transport" | "websocketConnectTimeoutMs"
@@ -92,6 +95,8 @@ type BridgeOptions = Pick<
   };
   // Optional public host capability; stock Pi need not expose it.
   onTransport?: (transport: string | undefined, model: Model<"openai-responses">) => void | Promise<void>;
+  onRequestPhase?: RequestPhaseObserver;
+  footer?: RequestFooter;
 };
 
 type RoutedBridgeOptions = BridgeOptions & { websocketProxy?: string };
@@ -501,6 +506,7 @@ export type ResponsesWebSocketBridge = {
   /** Internal public-payload-hook preparation; no I/O or host guard exemption. */
   prepare(payload: unknown, prepareRequest?: (payload: unknown) => Promise<Request>): unknown | Promise<unknown>;
   observeProviderEvent(event: unknown): void;
+  observeOutput: ReturnType<typeof createRequestProgress>["observeOutput"];
   fetch: typeof globalThis.fetch;
   finish(output: AssistantMessage): Promise<void>;
 };
@@ -521,6 +527,13 @@ export function createResponsesWebSocketBridge(
     ...suppliedOptions,
     websocketProxy: suppliedOptions.fixedProxy ?? (url && resolveEnvironmentProxy(url, suppliedOptions.env)),
   };
+  const footer = options.signal?.aborted ? undefined : options.footer?.(options.sessionId, !!options.onRequestPhase);
+  const clearFooter = () => footer?.();
+  if (footer) options.signal?.addEventListener("abort", clearFooter, { once: true });
+  const observer: RequestPhaseObserver | undefined = options.onRequestPhase
+    ?? (footer && ((phase, label) => footer(formatRequestPhase(phase, label))));
+  const { report, observeOutput } = createRequestProgress(observer, options.signal);
+  report("request");
   let pending: Pending | undefined;
   let wireAncestry = options.responseAncestry ?? "legacy";
   // Provider retries reuse this bridge; a failed repair must stay terminal.
@@ -539,7 +552,8 @@ export function createResponsesWebSocketBridge(
   };
   let connectionLimitRetried = false;
   // Compression applies only at the real HTTP send; WS/JSON bridge input stays raw.
-  const fallbackFetch = createResponsesHttpFetch(options.fetch, options.env, options.fixedProxy, options.proxyCa);
+  const fallbackFetch = createResponsesHttpFetch(options.fetch, options.env, options.fixedProxy, options.proxyCa,
+    observer ? (encoding) => report("waiting", transportLabel("SSE", encoding)) : undefined);
   const statusKey = transportKey(model.baseUrl, options.sessionId);
   // Both recovery policies bind to effective wire identity, never an unused API key.
   let checkpointKey = statusKey;
@@ -636,7 +650,9 @@ export function createResponsesWebSocketBridge(
     // Preserve the SDK's URL/init send shape for caller fetch and shared compression.
     const response = input === undefined ? await fallbackFetch(wireRequest)
       : await fallbackFetch(input, { ...init, headers: wireRequest.headers, body: JSON.stringify(body) });
-    await notifyTransport(transportLabel("SSE", getRequestCompressionEncoding(response)));
+    const transport = transportLabel("SSE", getRequestCompressionEncoding(response));
+    if (response.ok) report("waiting output", transport);
+    await notifyTransport(transport);
     return response;
   };
 
@@ -715,6 +731,7 @@ export function createResponsesWebSocketBridge(
         if (terminalRepairFailure.response && !request.signal.aborted) return terminalRepairFailure.response();
         throw terminalRepairFailure.error;
       }
+      report("request");
       if (coldPrepared) {
         try {
           request.signal.throwIfAborted();
@@ -843,7 +860,6 @@ export function createResponsesWebSocketBridge(
             scopeHash,
             // Every accepted attempt belongs to this logical request, including a replacement repair.
             onStreamError: (error) => { terminalRepairFailure = { error }; },
-            onSent: () => { if (checkpointProbe && pending?.sentStore) checkpointProbe.attempted = true; },
           };
           // Recovery must not reference state from the discarded connection,
           // and a scope that already rejected a cached anchor must not emit
@@ -915,15 +931,29 @@ export function createResponsesWebSocketBridge(
           wireAncestry = pending.ancestry;
           checkpointIntentSent ||= body.store === true || bridgeOwnedParent !== undefined;
           pending.sentStore = body.store === true;
+          const socket = acquired.connection.ws.socket as NodeWebSocket;
+          const kind = body.previous_response_id ? "WS/continuation" : "WS/full";
+          const wsLabel = () => transportLabel(kind, getWebSocketCompressionEncoding(socket.platformSocket.extensions));
+          if (socket.readyState === 0) report("connecting", kind);
+          pending.onSent = () => {
+            if (checkpointProbe && pending?.sentStore) checkpointProbe.attempted = true;
+            report("waiting", wsLabel());
+          };
+          request.signal.throwIfAborted();
           pending.connection.ws.send({ type: "response.create", ...body } as ResponsesClientEvent);
-          if (pending.connection.ws.socket.readyState === 1) { pending.opened = true; pending.onSent?.(); }
+          if (socket.readyState === 1) { pending.opened = true; pending.onSent(); }
           try {
+            request.signal.throwIfAborted();
             const first = await firstMessage(pending, request.signal);
             wireAccepted = true;
             durableSent = durableSent || durable;
             actualTransports.set(statusKey, cacheEnabled(options) ? "websocket-cached" : "websocket");
-            await notifyTransport(transportLabel(body.previous_response_id ? "WS/continuation" : "WS/full",
-              getWebSocketCompressionEncoding((pending.connection.ws.socket as NodeWebSocket).platformSocket.extensions)));
+            const transport = wsLabel();
+            report("waiting output", transport);
+            request.signal.throwIfAborted();
+            // The first-frame abort listener is gone. Do not gate stream handoff on UI work.
+            void notifyTransport(transport);
+            request.signal.throwIfAborted();
             return streamResponse(pending, first, request.signal);
           } catch (error) {
             // ResponsesWS queues send() until OPEN: a failed handshake never
@@ -1017,7 +1047,10 @@ export function createResponsesWebSocketBridge(
         referenceRepairStarted = true;
       }
     },
+    observeOutput,
     async finish(output) {
+      options.signal?.removeEventListener("abort", clearFooter);
+      clearFooter();
       if (output.api === "openai-responses" && output.stopReason === "error"
         && referenceRepairStarted && !options.signal?.aborted) {
         // Classification only: raw errors can carry credentials outside top-level redaction.
@@ -1121,6 +1154,7 @@ export function wrapResponsesWebSocketStream(
       for await (const event of source) {
         if (event.type === "done") await finish(event.message);
         else if (event.type === "error") await finish(event.error);
+        else bridge.observeOutput(event);
         target.push(event);
       }
     } catch (error) {

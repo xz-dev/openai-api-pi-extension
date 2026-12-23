@@ -99,6 +99,68 @@ async function sseServer(text: string) {
   };
 }
 
+test("cancelling during connecting never queues a WebSocket request", { timeout: 5_000 }, async () => {
+  const controller = new AbortController();
+  let sent = 0;
+  const upstream = await server((_body, _connection, socket) => {
+    sent++;
+    completed(socket, "resp_cancelled", "unexpected");
+  });
+  const bridge = createResponsesWebSocketBridge(model(upstream.baseUrl), {
+    transport: "websocket", signal: controller.signal,
+    onRequestPhase(phase) { if (phase === "connecting") controller.abort(); },
+  });
+  await assert.rejects(bridge.fetch(`${upstream.baseUrl}/responses`, {
+    method: "POST", body: JSON.stringify({ model: "mock-gpt", input: [], stream: true }), signal: controller.signal,
+  }), { name: "AbortError" });
+  assert.equal(sent, 0);
+});
+
+test("WS reports waiting before the first frame, then distinguishes creation from output", { timeout: 5_000 }, async (t) => {
+  const received = Promise.withResolvers<import("ws").WebSocket>();
+  const created = Promise.withResolvers<void>();
+  const upstream = await server((_body, _connection, socket) => received.resolve(socket));
+  const phases: string[] = [];
+  const options = { apiKey: "bridge-key", signal: t.signal, transport: "websocket" as const, maxRetries: 0,
+    onRequestPhase(phase: string, label?: string) {
+      phases.push(`${label ?? "-"}: ${phase}`);
+      if (phase === "waiting output") created.resolve();
+      if (phase === "waiting") throw new Error("broken progress observer");
+    } };
+  const stream = createOpenAIApiProvider().stream(model(upstream.baseUrl),
+    { messages: [{ role: "user", content: "ping", timestamp: 1 }] }, options);
+  const socket = await received.promise;
+  t.signal.addEventListener("abort", () => socket.terminate(), { once: true });
+  try {
+    assert.deepEqual(phases, ["-: request", "WS/full: connecting", "WS/full: waiting"]);
+    const [first, ...rest] = responseEvents("resp_progress", "ok");
+    socket.send(JSON.stringify(first));
+    await Promise.race([created.promise, once(socket, "close").then(() => assert.fail("closed before waiting output"))]);
+    assert.equal(phases.at(-1), "WS/full: waiting output");
+    for (const event of rest) socket.send(JSON.stringify(event));
+    const output = await stream.result();
+    assert.equal(output.stopReason, "stop", output.errorMessage ?? "WS response failed");
+    assert.equal(phases.at(-1), "WS/full: response");
+    assert.equal(upstream.connections, 1);
+  } finally { socket.terminate(); }
+});
+
+test("abort while observing the first WS frame never waits on transport UI", { timeout: 5_000 }, async (t) => {
+  const controller = new AbortController();
+  const signal = AbortSignal.any([controller.signal, t.signal]);
+  const upstream = await server((_body, _connection, socket) => completed(socket, "resp_cancel", "ok"));
+  const bridge = createResponsesWebSocketBridge(model(upstream.baseUrl), {
+    transport: "websocket", signal,
+    onTransport: () => {
+      controller.abort();
+      return new Promise<void>(() => {});
+    },
+  });
+  await assert.rejects(bridge.fetch(`${upstream.baseUrl}/responses`, {
+    method: "POST", body: JSON.stringify({ model: "mock-gpt", input: [], stream: true }), signal,
+  }), { name: "AbortError" });
+});
+
 test("SDK connection lifetime closes an idle connection on a late API error", { timeout: 5_000 }, async () => {
   let idleSocket: import("ws").WebSocket;
   const upstream = await server((_body, _connection, socket) => {

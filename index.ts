@@ -10,6 +10,7 @@ import { join } from "node:path";
 import {
   getAgentDir,
   type ExtensionAPI,
+  type ExtensionContext,
   SettingsManager,
   VERSION,
 } from "@earendil-works/pi-coding-agent";
@@ -53,6 +54,7 @@ import {
   createResponsesWebSocketBridge,
   getActualResponsesTransport,
   redactAssistantStream,
+  type RequestFooter,
   type ResponseReplayOwnership,
   type ResponsesWebSocketBridge,
   wrapResponsesWebSocketStream,
@@ -717,6 +719,7 @@ export function createOpenAIApiProvider(
   onCatalogNotes?: (notes: readonly string[], warnings: readonly string[]) => void,
   metadataDeps?: Parameters<typeof compileCatalogInWorker>[2],
   proxySnapshot?: PluginProxySnapshot,
+  footer?: RequestFooter,
 ): Provider<"openai-responses"> {
   let models = initialModels;
   let initialModelsPublished = false;
@@ -735,7 +738,7 @@ export function createOpenAIApiProvider(
   const bridgeOptions = (model: GatewayModel, context: Context, options: CheckpointOptions, ancestry: ResponseAncestryState) => {
     const raw = Object.hasOwn(options, "responseCheckpointExclude") ? options.responseCheckpointExclude : getRawCheckpointExclude();
     const mode = Object.hasOwn(options, "responseCheckpointMode") ? options.responseCheckpointMode : getRawCheckpointMode();
-    return { ...options, fixedProxy, proxyCa: proxySnapshot?.proxyCa, responseAncestry: ancestry, checkpoints: {
+    return { ...options, fixedProxy, proxyCa: proxySnapshot?.proxyCa, responseAncestry: ancestry, footer, checkpoints: {
       enabled: checkpointsEnabled(model, { ...options, responseCheckpointMode: mode }, raw),
       candidate: checkpointCandidate(context),
       encodeOutput: (output: piAI.AssistantMessage) => encodeCheckpointOutput(api, model, context, output),
@@ -836,7 +839,8 @@ export function createOpenAIApiProvider(
       const owned = bridgeOptions(model, context, options, ancestry);
       const bridge = createResponsesWebSocketBridge(model, owned);
       const replay = replayOwnership(owned.transport);
-      const sdkOptions = { ...options, responseReplay: replay.enabled, transport: "sse" as const, onTransport: undefined, fetch: bridge.fetch,
+      const sdkOptions = { ...options, responseReplay: replay.enabled, transport: "sse" as const, fetch: bridge.fetch,
+        onTransport: undefined, onRequestPhase: undefined,
         onPayload: payloadHook(bridge, owned.checkpoints.enabled, options.onPayload, replay),
         onProviderStreamEvent: providerEventHook(bridge, options) };
       return redactAssistantStream(
@@ -854,7 +858,8 @@ export function createOpenAIApiProvider(
       const owned = bridgeOptions(model, context, options, ancestry);
       const bridge = createResponsesWebSocketBridge(model, owned);
       const replay = replayOwnership(owned.transport);
-      const sdkOptions = { ...options, responseReplay: replay.enabled, transport: "sse" as const, onTransport: undefined, fetch: bridge.fetch,
+      const sdkOptions = { ...options, responseReplay: replay.enabled, transport: "sse" as const, fetch: bridge.fetch,
+        onTransport: undefined, onRequestPhase: undefined,
         onPayload: payloadHook(bridge, owned.checkpoints.enabled, options.onPayload, replay),
         onProviderStreamEvent: providerEventHook(bridge, options) };
       return redactAssistantStream(
@@ -879,7 +884,24 @@ export default async function (pi: ExtensionAPI, dependencies: {
   // Catalog diagnostics are transient: with a UI context they go through the
   // native notify channel; without UI/context they are written to stderr only.
   // Nothing is appended to the session, and stdout stays protocol-clean.
-  let sessionContext: { hasUI: boolean; ui: { notify(message: string, type?: "info" | "warning" | "error"): void } } | undefined;
+  let sessionContext: ExtensionContext | undefined;
+  let activeFooter: ((status?: string) => void) | undefined;
+  const footer: RequestFooter = (sessionId, hostOwnsDisplay) => {
+    const ctx = sessionContext;
+    if (!ctx?.hasUI || !sessionId || ctx.sessionManager.getSessionId() !== sessionId) return;
+    if (hostOwnsDisplay) {
+      activeFooter?.();
+      return;
+    }
+    const update = (status?: string) => {
+      // Late events from a superseded request must not replace or clear its successor.
+      if (activeFooter !== update) return;
+      if (status === undefined) activeFooter = undefined;
+      try { ctx.ui.setStatus(PROVIDER, status); } catch { /* UI teardown must not interrupt inference. */ }
+    };
+    activeFooter = update;
+    return update;
+  };
   const emitDiagnostic = (severity: "info" | "warning" | "error", message: string) => {
     notifyPlugin(sessionContext, message, severity);
   };
@@ -1023,6 +1045,7 @@ export default async function (pi: ExtensionAPI, dependencies: {
     packageCommands.setSession(ctx);
   });
   pi.on("session_shutdown", async () => {
+    activeFooter?.();
     sessionContext = undefined;
     await packageCommands.shutdown();
   });
@@ -1049,5 +1072,5 @@ export default async function (pi: ExtensionAPI, dependencies: {
     } catch {
       return "declared"; // Unreadable mode must not widen eligibility.
     }
-  }, reportCatalogNotes, dependencies.metadataCompile, proxySnapshot));
+  }, reportCatalogNotes, dependencies.metadataCompile, proxySnapshot, footer));
 }

@@ -2,6 +2,7 @@ import * as zlib from "node:zlib";
 import semver from "semver";
 import * as piAI from "@earendil-works/pi-ai";
 import * as shared from "@xz-dev/ai-transport";
+import { observeRequestDispatch } from "@xz-dev/ai-transport/progress";
 
 const host = piAI as typeof piAI & Partial<typeof shared>;
 // Use one implementation so the sender and label reader share response state.
@@ -40,8 +41,10 @@ export function createResponsesHttpFetch(
   env?: Readonly<Record<string, string | undefined>>,
   fixedProxy?: string,
   proxyCa?: string,
+  onDispatch?: (encoding: string | undefined) => void,
 ): typeof globalThis.fetch {
-  const send = shared.createEnvironmentProxyFetch(fetchImpl, env, fixedProxy, proxyCa);
+  const routed = shared.createEnvironmentProxyFetch(fetchImpl, env, fixedProxy, proxyCa);
+  const send = observeRequestDispatch(routed, onDispatch);
   if (fetchImpl || !undici || semver.major(undici) !== 6) return compressionFetch(send);
 
   // Undici 6 detaches byte uploads on first send, so a 307/308 cannot replay

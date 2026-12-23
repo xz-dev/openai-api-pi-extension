@@ -781,6 +781,85 @@ function notifyContext(hasUI: boolean, sink: { message: string; type?: string }[
   };
 }
 
+test("registered SSE progress uses a session-local footer only when the host lacks phase reporting", async () => {
+  metadataEnv(undefined);
+  const { provider, handlers } = await loadExtension();
+  const statuses: (string | undefined)[] = [];
+  const ctx = notifyContext(true, []);
+  await handlers.get("session_start")!({}, { ...ctx, ui: { ...ctx.ui,
+    setStatus: (key: string, value?: string) => { if (key === PROVIDER) statuses.push(value); },
+  } });
+  const model = { id: "mock", name: "Mock", provider: PROVIDER, api: "openai-responses" as const,
+    baseUrl: "http://127.0.0.1:1/v1", reasoning: false, input: ["text" as const], contextWindow: 64000, maxTokens: 1024,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+  const context = { messages: [{ role: "user" as const, content: "ping", timestamp: 1 }] };
+  const options = { apiKey: "test-key", transport: "sse" as const, maxRetries: 0, sessionId: "test" };
+  const run = async (extra: object) => {
+    const sent = Promise.withResolvers<void>();
+    const headers = Promise.withResolvers<Response>();
+    const stream = provider.streamSimple(model, context, { ...options, ...extra, fetch: async () => {
+      sent.resolve();
+      return headers.promise;
+    } });
+    await sent.promise;
+    const waiting = statuses.at(-1);
+    const item = { type: "message", id: "msg_1", role: "assistant", content: [{ type: "output_text", text: "ok" }] };
+    const events = [
+      { type: "response.created", response: { id: "resp_1" } },
+      { type: "response.output_item.added", output_index: 0, item },
+      { type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "ok" },
+      { type: "response.output_item.done", output_index: 0, item },
+      { type: "response.completed", response: { id: "resp_1", status: "completed", output: [item] } },
+    ];
+    headers.resolve(new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+      { headers: { "content-type": "text/event-stream" } }));
+    const output = await stream.result();
+    assert.equal(output.stopReason, "stop", output.errorMessage ?? "SSE response failed");
+    return waiting;
+  };
+  assert.match((await run({}))!, /^SSE(?: Zstd| gzip)? · waiting$/);
+  assert.equal(statuses[0], "request");
+  assert.match(statuses.at(-3)!, /^SSE.* · waiting output$/);
+  assert.match(statuses.at(-2)!, /^SSE.* · response$/);
+  assert.equal(statuses.at(-1), undefined);
+  statuses.length = 0;
+  const phases: string[] = [];
+  await run({ onRequestPhase: (phase: string) => phases.push(phase) });
+  assert.deepEqual(phases, ["request", "waiting", "waiting output", "response"]);
+  await run({ sessionId: "background" });
+  assert.deepEqual(statuses, [], "no duplicate or background status");
+
+  const pending = (signal: AbortSignal) => {
+    const dispatched = Promise.withResolvers<void>();
+    const result = provider.stream(model, context, { ...options, signal, fetch: async () => {
+      dispatched.resolve();
+      return new Promise<Response>((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    } }).result();
+    return { dispatched: dispatched.promise, result };
+  };
+  const old = new AbortController();
+  const first = pending(old.signal);
+  await first.dispatched;
+  const current = new AbortController();
+  const second = pending(current.signal);
+  await second.dispatched;
+  old.abort();
+  await first.result;
+  assert.match(statuses.at(-1)!, / · waiting$/, "a late abort must not clear its successor");
+  current.abort();
+  assert.equal(statuses.at(-1), undefined, "cancel clears immediately");
+  await second.result;
+  const replaced = new AbortController();
+  const third = pending(replaced.signal);
+  await third.dispatched;
+  assert.match(statuses.at(-1)!, / · waiting$/);
+  await run({ onRequestPhase: () => {} });
+  assert.equal(statuses.at(-1), undefined, "a host-owned request retires the stock footer");
+  replaced.abort();
+  await third.result;
+  await handlers.get("session_shutdown")!({}, undefined);
+});
+
 function refreshContext(credential: { key: string; baseUrl: string }, published: boolean[] = []) {
   return {
     credential: { type: "api_key" as const, key: credential.key, env: { [BASE_URL_ENV]: credential.baseUrl } },

@@ -65,7 +65,9 @@ for (const method of ["stream", "streamSimple"] as const) {
         baseUrl, reasoning: false, input: ["text"] as ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         contextWindow: 128000, maxTokens: 1024 };
       const notifications: Array<[string | undefined, string]> = [];
+      const waiting: Array<string | undefined> = [];
       const options = { transport, sessionId, maxRetries: 0,
+        onRequestPhase: (phase: string, label?: string) => { if (phase === "waiting") waiting.push(label); },
         onTransport: (label: string | undefined, actualModel: typeof model) => { notifications.push([label, actualModel.id]); } };
       const firstUser = { role: "user" as const, content: "one", timestamp: 1 };
       const secondUser = { role: "user" as const, content: "two", timestamp: 2 };
@@ -97,6 +99,7 @@ for (const method of ["stream", "streamSimple"] as const) {
       }, next]);
       assert.equal(getActualResponsesTransport(baseUrl, sessionId), usesSse ? "sse" : cached ? "websocket-cached" : "websocket");
       assert.equal(responses.getOpenAIResponsesWebSocketDebugStats?.(sessionId), undefined, "native planner/pool must stay unused");
+      assert.deepEqual(waiting, notifications.map(([label]) => label), "waiting identifies each actual upload before the response");
       // Stock has no observer for explicit SSE; preserve that host behavior.
       if (!usesSse || responses.getOpenAIResponsesWebSocketDebugStats) {
         const suffix = wsCompression ? " DEFLATE" : "";
@@ -181,10 +184,15 @@ test("auto reports actual SSE fallback; rejected observer cannot replay inferenc
     baseUrl: `http://127.0.0.1:${address.port}/v1`, reasoning: false, input: ["text"] as ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 1024 };
   const labels: Array<string | undefined> = [];
+  const phases: string[] = [];
+  const progress = { onRequestPhase: (phase: string, label?: string) => {
+    phases.push(`${label ?? "-"}: ${phase}`);
+    return Promise.reject(new Error("observer unavailable"));
+  } };
   const provider = createOpenAIApiProvider();
   const ask = () => provider.streamSimple(model,
     { messages: [{ role: "user", content: "one", timestamp: 1 }] },
-    { apiKey: "dummy-fallback-key", transport: "auto", sessionId: "fallback-observer", maxRetries: 0,
+    { ...progress, apiKey: "dummy-fallback-key", transport: "auto", sessionId: "fallback-observer", maxRetries: 0,
       onTransport: async (label: string | undefined, actualModel: typeof model) => {
         labels.push(label);
         assert.equal(actualModel, model);
@@ -195,6 +203,10 @@ test("auto reports actual SSE fallback; rejected observer cannot replay inferenc
   assert.equal(output.stopReason, "stop", output.errorMessage);
   assert.deepEqual(labels, ["SSE Zstd"]);
   assert.equal(upgrades, 4, "three native WS retries precede fallback");
+  assert.equal(phases.filter((value) => value === "WS/full: connecting").length, 4);
+  assert.deepEqual(phases.filter((value) => value.endsWith(": waiting")), ["SSE Zstd: waiting"],
+    "failed handshakes never report a submitted WS request");
+  assert.equal(phases.at(-1), "SSE Zstd: response");
   assert.equal(generations, 1);
   assert.equal(getActualResponsesTransport(model.baseUrl, "fallback-observer"), "sse");
 });
