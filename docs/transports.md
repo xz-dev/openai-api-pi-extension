@@ -48,6 +48,25 @@ Where the host exposes `onTransport(transport, model)`, bridge requests report
 parser mode. Continuation labels describe the sent parent reference, not a
 server cache hit. Observer failures do not retry inference.
 
+## Request progress
+
+In interactive stock Pi the extension uses its own footer status, without
+replacing other extensions' Working messages. When Pi supplies the optional
+`onRequestPhase` observer, Pi owns the display instead. Only one is active.
+
+- `request`: preparing the request, including local payload processing.
+- `connecting`: opening a new WebSocket. A reused socket skips this stage.
+- `waiting`: the open socket accepted the send or the HTTP sender received the
+  upload. This does not prove that the gateway received the whole request.
+- `waiting output`: the first WS response event or successful HTTP headers
+  arrived. `response.created` alone is not model output.
+- `response`: a text or reasoning delta or a tool call has started.
+
+The label follows the actual attempt, including reconnects and SSE fallback.
+A new attempt can return to an earlier stage. Completion, cancellation and
+session shutdown clear the extension's status. Progress does not change the
+retry policy, storage, or the separate `onTransport` notification.
+
 ## Fixed proxy
 
 When the top-level [`proxy` key](configuration.md#plugin-proxy) is set, every
