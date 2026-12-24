@@ -487,9 +487,23 @@ describe("output capture eligibility", () => {
 			),
 		).toBe(false);
 	});
-	it("compares exact tool argument bytes and opaque reasoning, allowing only omitted tool status", () => {
+	it.each(["function_call", "custom_tool_call"])("%s accepts only omitted or completed status on either side", (type) => {
+		const call = type === "function_call"
+			? functionCallItem()
+			: { type, id: "ctc_1", call_id: "call_1", name: "lookup", input: "x" };
+		const completed = { ...call, status: "completed" };
+		expect(responseOutputItemsCapturable([call], [completed])).toBe(true);
+		expect(responseOutputItemsCapturable([completed], [call])).toBe(true);
+		expect(responseOutputItemsCapturable([completed], [completed])).toBe(true);
+		for (const status of ["in_progress", "failed", null]) {
+			const invalid = { ...call, status };
+			expect(responseOutputItemsCapturable([invalid], [call])).toBe(false);
+			expect(responseOutputItemsCapturable([call], [invalid])).toBe(false);
+			expect(responseOutputItemsCapturable([invalid], [invalid])).toBe(false);
+		}
+	});
+	it("compares exact tool argument bytes and opaque reasoning", () => {
 		const call = functionCallItem();
-		expect(responseOutputItemsCapturable([{ ...call, status: "completed" }], [call])).toBe(true);
 		for (const changed of [
 			{ ...call, arguments: '{"x": 1}' },
 			{ ...call, call_id: "different" },

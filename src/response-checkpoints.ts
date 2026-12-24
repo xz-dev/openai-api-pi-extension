@@ -264,11 +264,14 @@ export function responseOutputItemsCapturable(
 		if (typeof record.id !== "string" || record.id.length === 0) return false;
 		if (typeof record.type !== "string" || !CAPTURABLE_OUTPUT_TYPES.has(record.type)) return false;
 		if (record.type === "function_call" || record.type === "custom_tool_call") {
-			// The converter omits only tool execution status; IDs, argument bytes,
-			// namespace and custom input must survive unchanged.
+			// Pi versions differ on whether replayed tool calls include status: "completed".
+			const encoded = encodedItems[index];
+			if (!encoded || typeof encoded !== "object" || Array.isArray(encoded)) return false;
 			const { status, ...content } = record;
+			const { status: replayStatus, ...replayed } = encoded as Record<string, unknown>;
 			if (status !== undefined && status !== "completed") return false;
-			return canonicalJson(content) === canonicalJson(encodedItems[index]);
+			if (replayStatus !== undefined && replayStatus !== "completed") return false;
+			return canonicalJson(content) === canonicalJson(replayed);
 		}
 		return canonicalJson(normalizeOutputText(record)) === canonicalJson(normalizeOutputText(encodedItems[index]));
 	});

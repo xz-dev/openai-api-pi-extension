@@ -55,7 +55,7 @@ jobs:
           JS
           git diff --exit-code -- package-lock.json
       - if: matrix.host == 'latest'
-        run: node --test tests/responses-sdk-parity.test.ts
+        run: node --test tests/responses-sdk-parity.test.ts tests/durable-provider.test.ts
 
   environment-proxy:
     strategy:

@@ -16,6 +16,10 @@ const user = (text: string) => ({ role: "user" as const, content: text, timestam
 const input = (text: string) => ({ role: "user", content: [{ type: "input_text", text }] });
 // Compare complete JSON wire semantics, not SDK-only undefined properties.
 const wireBody = (body: unknown) => JSON.parse(JSON.stringify(body));
+// Older Pi omits tool status on replay; newer Pi explicitly replays completed calls.
+function replayedCall(call: object, actual: object) {
+  return Object.hasOwn(actual, "status") ? { ...call, status: "completed" } : call;
+}
 const message = (id: string) => ({ id: `msg_${id}`, type: "message", role: "assistant", status: "completed",
   content: [{ type: "output_text", text: "ok", annotations: [] }] });
 function events(id: string, items: any[] = [message(id)]) {
@@ -222,14 +226,23 @@ test("function call, encrypted reasoning and tool result survive JSONL and resum
   assert.deepEqual(h.frames[0].input, [input("call the tool")]);
   assert.deepEqual(h.frames[0].tools[0].parameters, tools[0].parameters);
   const { type: _type, ...envelope } = h.frames[0];
-  assert.deepEqual(fullRequest, { ...envelope, stream: true,
-    input: [input("call the tool"), reasoning, call, toolOutput] });
+  const fullInput = [input("call the tool"), reasoning, replayedCall(call, fullRequest.input[2]), toolOutput];
+  assert.deepEqual(fullRequest, { ...envelope, stream: true, input: fullInput });
   assert.deepEqual(h.frames[1], { ...h.frames[0], previous_response_id: first.responseId, input: [toolOutput] });
   assert.deepEqual(h.stored.get(second.responseId)?.full,
     [input("call the tool"), reasoning, { ...call, status: "completed" }, toolOutput, message(second.responseId)]);
   assert.equal(h.frames.length, 2);
   assert.equal(h.generations, 2);
   assert.equal(h.headers.length, 2);
+
+  // HTTP/SSE must send the full tool history, not a WebSocket checkpoint.
+  const sse = await h.makeModels().streamSimple(h.model, { tools, messages: reopened.buildSessionContext().messages },
+    { ...h.options, transport: "sse" }).result();
+  assert.equal(sse.stopReason, "stop", sse.errorMessage);
+  assert.equal(h.httpFrames.length, 1);
+  assert.equal(h.httpFrames[0].previous_response_id, undefined);
+  assert.notEqual(h.httpFrames[0].store, true);
+  assert.deepEqual(h.httpFrames[0].input, fullInput);
 });
 
 test("unused apiKey changes preserve socket/checkpoint; effective Authorization changes isolate both", async (t) => {
@@ -399,6 +412,7 @@ test("real captured prefix edits and request envelope changes send complete sema
       ...options, onPayload: (body: any) => { payload = wireBody(body); },
     }).result();
     assert.equal(output.stopReason, "stop", output.errorMessage); assert.ok(output.responseCheckpoint);
+    expectedInput[2] = replayedCall(call, payload.input[2]);
     assert.deepEqual(payload.input, expectedInput, change);
     assert.deepEqual(payload.tools[0].parameters, context.tools[0].parameters);
     assert.equal(payload.max_output_tokens, options.maxTokens);
