@@ -39,8 +39,17 @@ alone is not output state.
 
 Once any text, reasoning or tool-call state exists, a fresh generation is never
 replayed. Explicit SSE can continue only by reattaching to the same response
-with the SDK's background replay `GET /responses/{id}?stream=true&starting_after=...`;
-those reattachments share the same recovery budget. If same-response
+with `GET /responses/{id}?stream=true&starting_after=...`. A host advertising
+background replay keeps its native parser and retrieval loop. On stock Pi the
+plugin instead feeds complete SSE events into one host stream and resumes at
+the last accepted sequence number. Both paths share the same three recovery
+waits with the initial request. The stock path requires explicit `sse`,
+`background:true`, `stream:true`, compatible storage and a stable response ID.
+It never enables storage or background execution, never follows retrieval
+redirects, and never shares a live cursor across calls. Duplicate sequences
+are ignored; gaps, changed IDs and rejected retrievals stop that stream.
+A foreground `request_timeout` error event is not an invitation to reconnect.
+If same-response
 reattachment is unavailable or exhausted, the partial output is terminal. WS
 responses have no such HTTP reattachment path here, so output-state loss is
 terminal without another create. Aborting the caller's signal stops the current

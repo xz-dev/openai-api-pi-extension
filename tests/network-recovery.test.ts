@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
+import { retryAssistantCall } from "@earendil-works/pi-ai";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/compat";
 import { WebSocketServer } from "ws";
 import { createNetworkRecoveryBudget, isOutputStateEvent } from "../src/network-recovery.ts";
@@ -346,18 +347,171 @@ for (const method of methods) {
       responseCheckpointExclude: ["*"],
       onPayload: (payload: unknown) => ({ ...(payload as Record<string, unknown>), background: true, store: true }),
     }).result();
-    if (!canReplay) {
-      assert.equal(output.stopReason, "error");
-      assert.equal(server.posts.length, 1);
-      assert.equal(server.gets.length, 0);
-      assert.equal(host.networkRetryCalls.length, 0);
-      return;
-    }
     assert.equal(output.stopReason, "stop", output.errorMessage);
+    assert.equal(output.content.filter((item) => item.type === "text").map((item) => item.text).join(""), "ok");
+    assert.ok(!output.diagnostics?.some((entry) => entry.type === "provider_response_replay_passthrough"));
     assert.equal(server.posts.length, 1, "reattachment is a GET on the original response id");
     assert.equal(server.gets.length, 2, "the first empty reattachment is retried once within the same budget");
     assert.equal(host.networkRetryCalls.length, 2);
     assert.deepEqual(host.networkRetryCalls.map((call) => [call.baseMs, call.maxMs]), [[1000, 1500], [2000, 2500]]);
+  });
+}
+
+test("stock: concurrent operations in the same session never share a live cursor", async (t) => {
+  resetHost();
+  const server = await wireServer(t, {
+    post: (body, response) => {
+      const id = `resp_${body.user}`;
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      for (const event of responseEvents(id, id).slice(0, 3)) response.write(`data: ${JSON.stringify(event)}\n\n`);
+      response.end();
+    },
+    get: (url, response, request) => {
+      const id = url.pathname.split("/").at(-1)!;
+      assert.equal(request.headers.authorization, `Bearer ${id}`);
+      assert.equal(url.searchParams.get("starting_after"), "2");
+      writeSse(response, responseEvents(id, id).slice(3));
+    },
+  });
+  const provider = createOpenAIApiProvider();
+  const results = await Promise.all(methods.map((method) => provider[method](model(server.baseUrl), context, {
+    apiKey: `resp_${method}`, transport: "sse", sessionId: "same-session",
+    onPayload: (payload: any) => ({ ...payload, user: method, background: true, store: true }),
+  }).result()));
+  for (const [i, result] of results.entries()) {
+    assert.equal(result.stopReason, "stop", result.errorMessage);
+    assert.equal(result.responseId, `resp_${methods[i]}`);
+  }
+  assert.deepEqual([server.posts.length, server.gets.length, host.networkRetryCalls.length], [2, 2, 2]);
+});
+
+for (const method of methods) for (const tool of [false, true]) for (const inBand of [false, true]) {
+  test(`${method}: stock GET ${inBand ? "SSE overloaded" : "503"} after ${tool ? "tool" : "text"} output vetoes outer replay`, async (t) => {
+    resetHost();
+    const all = responseEvents("resp_unavailable", "partial");
+    const server = await wireServer(t, {
+      post: (_, response) => {
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        const events = tool ? [all[0], { type: "response.output_item.added", sequence_number: 1, output_index: 0,
+          item: { type: "function_call", call_id: "call_1", id: "fc_1", name: "echo", arguments: "" } }] : all.slice(0, 3);
+        for (const event of events) response.write(`data: ${JSON.stringify(event)}\n\n`);
+        response.end();
+      },
+      get: (_, response) => {
+        if (inBand) writeSse(response, [{ type: "error", code: "server_error", message: "overloaded", sequence_number: tool ? 2 : 3 }]);
+        else response.writeHead(503).end();
+      },
+    });
+    let calls = 0;
+    const output = await retryAssistantCall(async () => {
+      calls++;
+      return createOpenAIApiProvider()[method](model(server.baseUrl), context, {
+        apiKey: "recovery-key", transport: "sse", onPayload: (payload: any) => ({ ...payload, background: true, store: true }),
+      }).result();
+    }, { enabled: true, maxRetries: 1, baseDelayMs: 1, maxAgentDelayMs: 2 });
+    assert.deepEqual([calls, server.posts.length, server.gets.length], [1, 1, 1]);
+    assert.equal(output.stopReason, "error");
+    assert.equal(output.content[0]?.type, tool ? "toolCall" : "text");
+    assert.ok(output.diagnostics?.some((d) => d.type === "provider_response_no_regeneration" && (inBand || d.details?.status === 503)));
+  });
+}
+
+for (const fault of ["duplicate-id", "deadline"] as const) test(`stock replay: ${fault} cannot start a GET`, async (t) => {
+  resetHost();
+  const all = responseEvents("resp_untrusted", "partial");
+  const server = await wireServer(t, {
+    post: (_, response) => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      for (const [sequence_number, event] of all.slice(1, 3).entries()) {
+        response.write(`data: ${JSON.stringify({ ...event, sequence_number })}\n\n`);
+      }
+      if (fault === "duplicate-id") response.end(`data: ${JSON.stringify(all[0])}\n\n`);
+    },
+    get: (_, response) => { response.writeHead(403).end(); },
+  });
+  const signal = AbortSignal.timeout(2500);
+  const output = await createOpenAIApiProvider().stream(model(server.baseUrl), context, {
+    apiKey: "recovery-key", transport: "sse", timeoutMs: 350, signal,
+    onPayload: (payload: any) => ({ ...payload, background: true, store: true }),
+  }).result();
+  assert.equal(signal.aborted, false, "the request deadline must stop the stalled body before the caller guard");
+  assert.equal(output.stopReason, "error");
+  assert.deepEqual([server.posts.length, server.gets.length, host.networkRetryCalls.length], [1, 0, 0]);
+});
+
+for (const method of methods) test(`${method}: stock cursor preserves a fragmented tool call in one parser`, async (t) => {
+  resetHost();
+  const tool = { id: "fc_1", type: "function_call", call_id: "call_1", name: "echo", arguments: "" };
+  const done = { ...tool, status: "completed", arguments: '{"n":42}' };
+  const events = [
+    { type: "response.created", response: { id: "resp_tool", status: "in_progress" } },
+    { type: "response.output_item.added", item: tool, output_index: 0 },
+    { type: "response.function_call_arguments.delta", item_id: tool.id, output_index: 0, delta: '{"n":' },
+    { type: "response.function_call_arguments.delta", item_id: tool.id, output_index: 0, delta: '42}' },
+    { type: "response.output_item.done", item: done, output_index: 0 },
+    { type: "response.completed", response: { id: "resp_tool", status: "completed", output: [done] } },
+  ].map((event, sequence_number) => ({ ...event, sequence_number }));
+  const server = await wireServer(t, {
+    post: (_, response) => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      for (const event of events.slice(0, 3)) response.write(`data: ${JSON.stringify(event)}\n\n`);
+      response.end(`data: ${JSON.stringify(events[3]).slice(0, 32)}`);
+    },
+    get: (url, response) => {
+      assert.equal(url.searchParams.get("starting_after"), "2");
+      writeSse(response, events.slice(2));
+    },
+  });
+  const stream = createOpenAIApiProvider()[method](model(server.baseUrl), context, {
+    apiKey: "recovery-key", transport: "sse", onPayload: (payload: any) => ({ ...payload, background: true, store: true }),
+  });
+  const types: string[] = [];
+  for await (const event of stream) types.push(event.type);
+  const output = await stream.result();
+  assert.equal(output.stopReason, "toolUse", output.errorMessage);
+  assert.equal(output.content.length, 1);
+  assert.deepEqual(output.content[0].type === "toolCall" && output.content[0].arguments, { n: 42 });
+  assert.equal(types.filter((type) => type === "toolcall_end").length, 1);
+  assert.equal(server.posts.length, 1);
+  assert.equal(server.gets.length, 1);
+});
+
+for (const method of methods) for (const fault of ["gap", "wrong-id", "denied", "exhaust", "cancel", "store-false", "duplicate"] as const) {
+  test(`${method}: stock background replay ${fault}`, async (t) => {
+    const controller = new AbortController();
+    resetHost(() => {
+      if (fault === "cancel") queueMicrotask(() => controller.abort());
+      return 0;
+    });
+    const all = responseEvents("resp_original", "ok");
+    const server = await wireServer(t, {
+      post: (_, response) => {
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        for (const event of all.slice(0, 3)) response.write(`data: ${JSON.stringify(event)}\n\n`);
+        response.end(': idle\n\ndata: {"type":"keepalive"}\n\ndata: {"type":"partial');
+      },
+      get: (url, response, request) => {
+        assert.equal(request.headers.authorization, "Bearer recovery-key");
+        assert.equal(url.pathname, "/v1/responses/resp_original");
+        assert.equal(url.searchParams.get("starting_after"), "2");
+        assert.equal(request.headers["content-encoding"], undefined);
+        if (fault === "denied") return void response.writeHead(403).end();
+        if (fault === "exhaust") return void response.writeHead(200, { "content-type": "text/event-stream" }).end();
+        if (fault === "gap") return writeSse(response, all.slice(4));
+        if (fault === "wrong-id") return writeSse(response, responseEvents("resp_other", "bad"));
+        writeSse(response, all.slice(2));
+      },
+    });
+    const output = await createOpenAIApiProvider()[method](model(server.baseUrl), context, {
+      apiKey: "recovery-key", transport: "sse", signal: controller.signal,
+      onPayload: (payload: any) => ({ ...payload, background: true, store: fault !== "store-false" }),
+    }).result();
+    assert.equal(server.posts.length, 1);
+    assert.equal(server.gets.length, fault === "exhaust" ? 3 : fault === "cancel" || fault === "store-false" ? 0 : 1);
+    assert.equal(host.networkRetryCalls.length, fault === "cancel" ? 1 : server.gets.length);
+    assert.equal(output.stopReason, fault === "duplicate" ? "stop" : fault === "cancel" ? "aborted" : "error");
+    if (fault === "denied") assert.match(output.errorMessage ?? "", /403/);
+    assert.equal(output.content[0]?.type === "text" && output.content[0].text, "ok");
   });
 }
 

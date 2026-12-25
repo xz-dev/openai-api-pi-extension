@@ -8,6 +8,7 @@ import {
   type AssistantMessage,
   type AssistantMessageEventStream,
   createAssistantMessageEventStream,
+  isRetryableAssistantError,
   appendAssistantMessageDiagnostic,
   type Model,
   registerSessionResourceCleanup,
@@ -21,6 +22,7 @@ import { createResponsesHttpFetch, getRequestCompressionEncoding, getWebSocketCo
 
 import { captureCheckpoint, hashCanonical, planCheckpoint, responseEventOutput, responseOutputItemsCapturable,
   type CheckpointCandidate, type ResponseCheckpoint } from "./response-checkpoints.ts";
+import { replayBackgroundSse } from "./background-replay.ts";
 import { isTransientNetworkError, observeSseNetworkResponse, ResponsesWebSocketCloseError, ResponsesWebSocketTransportError,
   type BridgeNetworkFailure } from "./network-recovery.ts";
 
@@ -34,7 +36,7 @@ const CHECKPOINT_COOLDOWN_MS = AUTO_SSE_COOLDOWN_MS;
 const encoder = new TextEncoder();
 const MESSAGE_ID_REJECTION = "previous_response_id must be a response.id (resp_*), not a message id";
 
-type RequestBody = Omit<ResponsesClientEvent, "type"> & { input?: ResponseInputItem[]; stream?: boolean };
+type RequestBody = Omit<ResponsesClientEvent, "type"> & { input?: ResponseInputItem[]; stream?: boolean; background?: boolean };
 type Continuation = {
   request: RequestBody;
   responseId: string;
@@ -101,6 +103,7 @@ type BridgeOptions = Pick<
   footer?: RequestFooter;
   // The provider-level recovery loop owns retry/fallback generation attempts.
   networkRecoveryOwner?: "plugin";
+  localReplay?: ResponseReplayOwnership;
   beforeNetworkRetry?: (signal?: AbortSignal) => Promise<boolean>;
 };
 
@@ -658,18 +661,32 @@ export function createResponsesWebSocketBridge(
     const wireRequest = new Request(fallbackRequest, { body: JSON.stringify(body) });
     if (!options.fetch) negotiateSseResponse(wireRequest);
     // Preserve the SDK's URL/init send shape for caller fetch and shared compression.
+    const replay = body.background === true && body.stream === true && (body.store === true || body.store === undefined)
+      ? options.localReplay : undefined;
+    const replaySignal = replay && options.timeoutMs && options.timeoutMs > 0
+      ? AbortSignal.any([wireRequest.signal, AbortSignal.timeout(options.timeoutMs), ...(options.signal ? [options.signal] : [])])
+      : undefined;
     let response: Response;
     try {
-      response = input === undefined ? await fallbackFetch(wireRequest)
-        : await fallbackFetch(input, { ...init, headers: wireRequest.headers, body: JSON.stringify(body) });
+      response = input === undefined ? await fallbackFetch(wireRequest, replaySignal ? { signal: replaySignal } : undefined)
+        : await fallbackFetch(input, { ...init, headers: wireRequest.headers, body: JSON.stringify(body),
+          ...(replaySignal ? { signal: replaySignal } : {}) });
     } catch (error) {
-      markNetworkFailure(error, "sse", true, "before_response");
+      if (!replaySignal?.aborted) markNetworkFailure(error, "sse", true, "before_response");
       throw error;
     }
     const transport = transportLabel("SSE", getRequestCompressionEncoding(response));
     if (response.ok) report("waiting output", transport);
     await notifyTransport(transport);
-    return observeSseNetworkResponse(response, (error) => markNetworkFailure(error, "sse", true, "stream"));
+    const onLoss = (error: unknown) => markNetworkFailure(error, "sse", true, "stream");
+    if (replay && options.beforeNetworkRetry && response.status === 200 && response.body
+      && !response.redirected && /^text\/event-stream\b/i.test(response.headers.get("content-type") ?? "")) {
+      replay.enabled = true;
+      replay.local = true;
+      return replayBackgroundSse(response, wireRequest, fallbackFetch, options.beforeNetworkRetry, replaySignal ?? options.signal, onLoss,
+        (status) => { replay.rejectedStatus = status; });
+    }
+    return observeSseNetworkResponse(response, onLoss);
   };
 
   return {
@@ -1212,6 +1229,8 @@ export function createResponsesWebSocketBridge(
 }
 
 export type ResponseReplayOwnership = {
+  local?: boolean;
+  rejectedStatus?: number;
   enabled: boolean;
   requested: boolean;
   reason: "host_unsupported" | "bridge_owns_transport";
@@ -1226,6 +1245,11 @@ export function wrapResponsesWebSocketStream(
   const target = createAssistantMessageEventStream();
   const finish = async (output: AssistantMessage) => {
     await bridge.finish(output);
+    if (replay?.local && output.stopReason === "error" && output.content.length > 0 && !bridge.getNetworkFailure()) {
+      appendAssistantMessageDiagnostic(output, { type: "provider_response_no_regeneration", timestamp: Date.now(),
+        details: { reason: "background_stream_failed", status: replay.rejectedStatus } });
+      if (isRetryableAssistantError(output)) output.errorMessage = "Background stream failed after partial output. Automatic replay stopped.";
+    }
     if (replay?.requested && !replay.enabled) {
       appendAssistantMessageDiagnostic(output, { type: "provider_response_replay_passthrough", timestamp: Date.now(),
         details: { reason: replay.reason, configuredTransport: replay.configuredTransport } });
