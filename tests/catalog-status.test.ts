@@ -70,7 +70,7 @@ test("provider status records 304, 200, cached fallback and unavailable without 
   assert.match(formatCatalogStatus(cached).join("\n"), /Body: skipped/);
   assert.match(formatCatalogStatus(cached).join("\n"), /Compile: skipped/);
   assert.equal(requests, afterChanged + 1);
-  const checkedAt = cached.checkedAt;
+  const persistedAt = context.stored?.checkedAt;
   formatCatalogStatus(readCatalogStatus());
   assert.equal(requests, afterChanged + 1, "rendering the status probed the network");
 
@@ -78,7 +78,7 @@ test("provider status records 304, 200, cached fallback and unavailable without 
   const fallback = readCatalogStatus();
   assert.equal(fallback.outcome, "cached");
   if (fallback.outcome !== "cached") return;
-  assert.equal(fallback.checkedAt, checkedAt);
+  assert.equal(fallback.checkedAt, persistedAt);
   assert.equal(fallback.count, 1);
   assert.equal(readCatalogStatus("other-scope").outcome, "unavailable");
   } finally {
