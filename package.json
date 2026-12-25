@@ -34,7 +34,7 @@
     "pi-extension-utils": "git+https://github.com/xz-dev/pi-extension-utils.git#40de7ec31f85597862a52185422892d6c25f8e4f",
     "minimatch": "11.0.1",
     "modelparams": "*",
-    "openai": "6.40.0",
+    "openai": "7.80.0",
     "semver": "^7.8.5",
     "ws": "^8.18.0",
     "yaml": "^2.9.1"
