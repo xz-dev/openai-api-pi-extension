@@ -1,0 +1,99 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { test } from "node:test";
+import { createOpenAIApiProvider, catalogScope, type GatewayModel } from "../index.ts";
+
+const stored: GatewayModel = {
+  id: "stored-model",
+  name: "stored-model",
+  provider: "openai-api-extension",
+  api: "openai-responses",
+  baseUrl: "http://127.0.0.1",
+  reasoning: false,
+  input: ["text"],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  contextWindow: 64000,
+  maxTokens: 8192,
+};
+
+async function listen(status: number, body?: string) {
+  const headers: Array<string | undefined> = [];
+  const server = createServer((request, response) => {
+    headers.push(request.headers["if-none-match"]);
+    response.writeHead(status, { "content-type": "application/json", etag: '"fresh"' });
+    response.end(body === undefined ? JSON.stringify({ models: [{ slug: "fresh-model", context_window: 1000, max_tokens: 100 }] }) : body);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  return { headers, baseUrl: `http://127.0.0.1:${port}/v1`, close: () => server.close() };
+}
+
+function call(baseUrl: string, key: string | undefined, scope: string | undefined, signal = new AbortController().signal) {
+  const persists: Array<{ scope?: string; etag?: string; models?: readonly { id: string }[] } | null | undefined> = [];
+  const provider = createOpenAIApiProvider([]);
+  const task = provider.refreshModels!({
+    credential: key ? { type: "api_key", key, env: { OPENAI_API_EXTENSION_BASE_URL: baseUrl } } : undefined,
+    stored: { models: [stored], checkedAt: 10, etag: '"old"', ...(scope ? { scope } : {}) },
+    allowNetwork: key !== undefined,
+    force: true,
+    signal,
+    publish: async (publication: { persist?: { scope?: string; etag?: string; models?: readonly { id: string }[] } | null; update?: () => void }) => {
+      persists.push(publication.persist);
+      publication.update?.();
+      return true;
+    },
+  });
+  return { provider, persists, task };
+}
+
+test("scope changes when the endpoint, account or client version changes", () => {
+  assert.equal(catalogScope("https://gateway.example/v1", "account-a", "1"), catalogScope("https://gateway.example/v1", "account-a", "1"));
+  assert.notEqual(catalogScope("https://gateway.example/v1", "account-a", "1"), catalogScope("https://other.example/v1", "account-a", "1"));
+  assert.notEqual(catalogScope("https://gateway.example/v1", "account-a", "1"), catalogScope("https://gateway.example/v1", "account-b", "1"));
+  assert.notEqual(catalogScope("https://gateway.example/v1", "account-a", "1"), catalogScope("https://gateway.example/v1", "account-a", "2"));
+  assert.equal(catalogScope("https://gateway.example/v1", "account-a", "1").includes("account-a"), false);
+});
+
+test("logout and a mismatched scope do not restore the snapshot or send its validator", async () => {
+  const server = await listen(200);
+  try {
+    const loggedOut = call(server.baseUrl, undefined, catalogScope(server.baseUrl, "test-key", "1"), new AbortController().signal);
+    await loggedOut.task;
+    assert.deepEqual(loggedOut.provider.getModels(), []);
+    const mismatched = call(server.baseUrl, "test-key", catalogScope(server.baseUrl, "test-key", "stale-client"));
+    await mismatched.task;
+    assert.equal(server.headers[0], undefined);
+    assert.equal(mismatched.provider.getModels()[0]?.id, "fresh-model");
+  } finally {
+    server.close();
+  }
+});
+
+test("denial clears the snapshot and keeps the opaque HTTP 404 mapping", async () => {
+  const denied = await listen(401, "token test-key");
+  const opaque = await listen(404, "");
+  try {
+    const rejected = call(denied.baseUrl, "test-key", catalogScope(denied.baseUrl, "test-key"));
+    await assert.rejects(rejected.task, (error: Error) => {
+      assert.equal(error.message, "Model discovery failed: HTTP 401: token [REDACTED]");
+      assert.equal(error.message.includes("test-key"), false);
+      return true;
+    });
+    assert.deepEqual(rejected.provider.getModels(), []);
+    assert.equal(rejected.persists.at(-1), null);
+
+    const hidden = call(opaque.baseUrl, "test-key", catalogScope(opaque.baseUrl, "test-key"));
+    await assert.rejects(hidden.task, (error: Error) => {
+      assert.equal(error.message, "Model discovery failed: HTTP 404");
+      return true;
+    });
+    assert.deepEqual(hidden.provider.getModels(), []);
+    assert.equal(hidden.persists.at(-1), null);
+  } finally {
+    denied.close();
+    opaque.close();
+  }
+});
