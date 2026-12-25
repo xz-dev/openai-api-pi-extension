@@ -147,7 +147,7 @@ for (const refusal of ["unreachable", "407"] as const) {
     assert.deepEqual(backup.forwarded, []);
     assert.deepEqual(backup.tunnels, []);
     if (refusal === "407") {
-      assert.equal(proxyHits.filter((method) => method === "GET").length, 4);
+      assert.equal(proxyHits.filter((method) => method === "GET").length, 3);
       assert.equal(proxyHits.filter((method) => method === "CONNECT").length, 2);
       const posts = proxyHits.filter((method) => method === "POST").length;
       assert.ok(posts >= 2 && posts <= 4, "each SSE entry allows at most one compression probe resend on the same proxy");

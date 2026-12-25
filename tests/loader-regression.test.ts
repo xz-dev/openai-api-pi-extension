@@ -75,7 +75,9 @@ test("real Pi loader queues exactly one complete native provider", async () => {
 test("provider-info reports actual transport and live connection without exposing key", async () => {
   savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
   delete process.env.PI_OFFLINE;
+  let requests = 0;
   const server = createServer((request, response) => {
+    requests += 1;
     assert.equal(request.url, `/v1/models?client_version=${VERSION}`);
     assert.equal(request.headers.authorization, "Bearer provider-info-key");
     response.writeHead(200, { "content-type": "application/json" });
@@ -169,13 +171,15 @@ test("provider-info reports actual transport and live connection without exposin
   }, "tui");
 
   await runner.getCommand("provider-info")?.handler("", runner.createCommandContext());
+  assert.equal(requests, 0, "provider-info probed the network");
   assert.equal(notifications.length, 1);
   assert.equal(notifications[0]?.type, "info");
   assert.match(notifications[0]?.message ?? "", /Transport: not connected yet/);
   assert.match(notifications[0]?.message ?? "", /Configured transport: websocket-cached/);
   assert.match(notifications[0]?.message ?? "", new RegExp(`Server: ${baseUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
-  assert.match(notifications[0]?.message ?? "", /Connection: ✓ connected; API key valid/);
-  assert.match(notifications[0]?.message ?? "", /Models: 2/);
+  assert.match(notifications[0]?.message ?? "", /Connection: catalog status unavailable/);
+  assert.match(notifications[0]?.message ?? "", /Catalog: unavailable/);
+  assert.match(notifications[0]?.message ?? "", /Models: 0/);
   assert.doesNotMatch(notifications[0]?.message ?? "", /provider-info-key/);
 });
 
@@ -296,7 +300,9 @@ test("async factory starts no metadata worker and loads instantly", async () => 
 test("provider-info separates metadata config errors from auth failures", async () => {
   savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
   delete process.env.PI_OFFLINE;
+  let requests = 0;
   const server = createServer((request, response) => {
+    requests += 1;
     assert.equal(request.headers.authorization, "Bearer provider-info-key");
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify({ models: [{ slug: "cfg-model", context_window: 64000 }] }));
@@ -348,10 +354,10 @@ test("provider-info separates metadata config errors from auth failures", async 
   }, "tui");
 
   await runner.getCommand("provider-info")?.handler("", runner.createCommandContext());
+  assert.equal(requests, 0, "provider-info probed the network");
   assert.equal(notifications.length, 1);
   const message = notifications[0]?.message ?? "";
-  assert.match(message, /Connection: ✓ connected; API key valid/, "config error is not an auth failure");
-  assert.match(message, /Metadata: ✗ config error:/);
+  assert.match(message, /Catalog: unavailable/);
   assert.doesNotMatch(message, /provider-info-key/);
 });
 

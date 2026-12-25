@@ -966,7 +966,7 @@ test("registered login, refresh and catalog diagnostics send /models via the YAM
   };
   await commands.get("provider-info")!.handler("", ctx as never);
   assert.match(notices.at(-1)?.message ?? "", /Connection: ✓ connected; API key valid/);
-  assert.equal(fixed.forwarded.length, 3, "provider-info used the same proxy");
+  assert.equal(fixed.forwarded.length, 2, "provider-info did not probe");
   assert.ok(notices.at(-1)?.message.includes(`Proxy: ${new URL(fixed.url).origin}`));
   await commands.get("provider-metadata")!.handler("", ctx as never);
   assert.equal(notices.at(-1)?.type, "info");
@@ -974,8 +974,8 @@ test("registered login, refresh and catalog diagnostics send /models via the YAM
   assert.match(file, /^\/.*metadata-compile\.txt$/);
   t.after(() => rm(join(file, ".."), { recursive: true, force: true }));
   assert.match(await readFile(file, "utf8"), /proxy-catalog/);
-  assert.equal(server.requests.length, 4, "no direct or duplicate gateway requests");
-  assert.deepEqual(fixed.forwarded.map(({ url }) => new URL(url).pathname), Array(4).fill("/v1/models"));
+  assert.equal(server.requests.length, 3, "no direct or duplicate gateway requests");
+  assert.deepEqual(fixed.forwarded.map(({ url }) => new URL(url).pathname), Array(3).fill("/v1/models"));
   for (const other of [processProxy, providerProxy]) {
     assert.deepEqual(other.forwarded, []);
     assert.deepEqual(other.tunnels, []);
@@ -1042,7 +1042,7 @@ test("provider-info shows only the fixed proxy scheme and host, even without log
 test("provider-info prefixes configured and unconfigured connection results", async () => {
   metadataEnv(undefined);
   const server = await gateway("info-prefix-model");
-  const { commands, appends } = await loadExtension();
+  const { commands, appends, provider } = await loadExtension();
   const notices: { message: string; type?: string }[] = [];
   let auth: { auth: { baseUrl: string; apiKey: string } } | undefined;
   const ctx = {
@@ -1052,7 +1052,14 @@ test("provider-info prefixes configured and unconfigured connection results", as
   await commands.get("provider-info")!.handler("", ctx as never);
   assert.equal(notices[0]?.type, "warning");
   auth = { auth: { baseUrl: server.baseUrl, apiKey: "test-key" } };
+  await provider.refreshModels!({
+    credential: { type: "api_key", key: "test-key", env: { OPENAI_API_EXTENSION_BASE_URL: server.baseUrl } },
+    allowNetwork: true, force: true, signal: AbortSignal.timeout(5000),
+    publish: async (entry: { update: () => void }) => { entry.update(); return true; },
+  } as never);
+  const beforeInfo = server.requests.length;
   await commands.get("provider-info")!.handler("", ctx as never);
+  assert.equal(server.requests.length, beforeInfo, "provider-info probed the network");
   assert.equal(notices[1]?.type, "info");
   assert.ok(notices.every((notice) => notice.message.startsWith(`${OUTPUT_PREFIX} `)));
   assert.ok(notices.every((notice) => !notice.message.includes("test-key")));

@@ -99,7 +99,7 @@ test("update command activates data then refreshes, queries and exports the same
     assert.ok(notices.every((n) => !n.message.includes("sk-integration-only")));
     assert.equal(appendCalls, 0);
     assert.equal(runnerCalls.filter((args) => args[0] === "install").length, 1);
-    assert.equal(requests.length, 3, "only gateway catalog requests, no inference or registry HTTP");
+    assert.equal(requests.length, 2, "only gateway catalog requests, no inference or registry HTTP");
     rmSync(join(file, ".."), { recursive: true, force: true });
     await handlers.get("session_shutdown")?.({}, undefined as never);
   } finally {
