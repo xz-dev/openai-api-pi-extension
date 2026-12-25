@@ -73,7 +73,7 @@ async function load(dir: string, baseUrl: string, proxy?: string) {
 }
 
 for (const refusal of ["unreachable", "407"] as const) {
-  test(`fixed ${refusal} proxy never sends discovery or either stream directly or via the backup`, { timeout: 10_000 }, async (t) => {
+  test(`fixed ${refusal} proxy never sends discovery or either stream directly or via the backup`, { timeout: 45_000 }, async (t) => {
     const backup = await startHttpProxy();
     t.after(backup.close);
     const requests: string[] = [];
@@ -99,9 +99,10 @@ for (const refusal of ["unreachable", "407"] as const) {
       proxyHits.push("CONNECT");
       socket.end('HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="loopback"\r\nContent-Length: 0\r\n\r\n');
     });
+    // Keep the port reserved: a parallel fixture can otherwise inherit the failed proxy's POSTs.
+    if (refusal === "unreachable") proxyServer.prependListener("connection", (socket) => socket.destroy());
     const proxy = await listen(proxyServer);
-    if (refusal === "unreachable") await proxy.close();
-    else t.after(proxy.close);
+    t.after(proxy.close);
     const fixed = new URL(proxy.url);
     fixed.username = "fixture-proxy-user";
     fixed.password = "fixture-password";
@@ -134,7 +135,8 @@ for (const refusal of ["unreachable", "407"] as const) {
     for (const stream of [provider.stream, provider.streamSimple]) {
       for (const transport of ["sse", "websocket"] as const) {
         const output = await stream(model(baseUrl), context, {
-          apiKey: key, env: conflictingProxyEnv(backup.url), transport, signal: AbortSignal.timeout(5000), maxRetries: 0,
+          // A transient refusal can consume three waits (up to 8.5 seconds).
+          apiKey: key, env: conflictingProxyEnv(backup.url), transport, signal: AbortSignal.timeout(10_500), maxRetries: 0,
         }).result();
         assert.equal(output.stopReason, "error", output.errorMessage);
         assertSafe(output.errorMessage ?? "");

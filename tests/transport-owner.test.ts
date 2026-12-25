@@ -171,7 +171,7 @@ test("auto reports actual SSE fallback; rejected observer cannot replay inferenc
   });
   http.on("upgrade", (_request, socket) => {
     upgrades++;
-    socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    socket.end("HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
   });
   await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
   t.after(async () => {
@@ -198,12 +198,11 @@ test("auto reports actual SSE fallback; rejected observer cannot replay inferenc
         assert.equal(actualModel, model);
         throw new Error("observer unavailable");
       } }).result();
-  for (let i = 0; i < 3; i++) assert.equal((await ask()).stopReason, "error");
   const output = await ask();
   assert.equal(output.stopReason, "stop", output.errorMessage);
   assert.deepEqual(labels, ["SSE Zstd"]);
-  assert.equal(upgrades, 4, "three native WS retries precede fallback");
-  assert.equal(phases.filter((value) => value === "WS/full: connecting").length, 4);
+  assert.equal(upgrades, 1, "426 rejects the upgrade before any create");
+  assert.equal(phases.filter((value) => value === "WS/full: connecting").length, 1);
   assert.deepEqual(phases.filter((value) => value.endsWith(": waiting")), ["SSE Zstd: waiting"],
     "failed handshakes never report a submitted WS request");
   assert.equal(phases.at(-1), "SSE Zstd: response");

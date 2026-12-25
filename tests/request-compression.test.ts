@@ -444,7 +444,7 @@ test(`auto SSE fallback labels the final upload encoding: ${acceptedEncoding ?? 
     { apiKey: "compress-key", transport: "auto", sessionId: "auto-compress", maxRetries: 0, websocketConnectTimeoutMs: 500,
       onTransport: (label: string | undefined) => { labels.push(label); } },
   ).result();
-  for (let i = 0; i < 3; i++) assert.equal((await ask()).stopReason, "error");
+  assert.equal((await ask()).stopReason, "error", "one logical request exhausts four transient WS attempts");
   const output = await ask();
   assert.equal(output.stopReason, "stop", output.errorMessage);
   const index = uploadCodecs.indexOf(acceptedEncoding);

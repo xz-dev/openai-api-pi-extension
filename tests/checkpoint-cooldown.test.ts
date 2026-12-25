@@ -372,7 +372,7 @@ test("auto with checkpoints on still falls back to SSE on a pre-open handshake f
     { messages: [{ role: "user", content: "one", timestamp: 1 }] },
     { apiKey: "bridge-key", transport: "auto", sessionId: "checkpoint-handshake-sse", maxRetries: 0, websocketConnectTimeoutMs: 1_000 },
   ).result();
-  for (let i = 0; i < 3; i++) assert.equal((await ask()).stopReason, "error");
+  assert.equal((await ask()).stopReason, "error", "one logical request exhausts four pre-open transport attempts");
   const out = await ask();
   assert.equal(out.stopReason, "stop", out.errorMessage);
   assert.equal(bodies.length, 1);
@@ -847,7 +847,7 @@ test("transport SSE cooldown never consumes expired checkpoint probe; WS recover
     socket.once("close", () => resolve()); socket.close(1000, "force handshake");
   })));
   wss.options.verifyClient = (_info, done) => done(false, 503);
-  for (let i = 0; i < 3; i++) assert.equal((await ask()).stopReason, "error");
+  assert.equal((await ask()).stopReason, "error", "one logical request exhausts four handshake attempts");
   assert.equal((await ask()).stopReason, "stop");
   context.mock.timers.tick(60_000); // checkpoint deadline reached; transport still cooled
   assert.equal((await ask()).stopReason, "stop");

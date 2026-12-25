@@ -9,19 +9,47 @@ for both `stream` and `streamSimple`, including checkpoint policy/capture:
   `previous_response_id` plus only new input when the conversation prefix still
   matches; otherwise sends full local context or fails if known server ancestry
   cannot be preserved.
-- `auto`: tries cached WebSocket first. Transport failures allow three WebSocket
-  retries through Pi's retry owner; the fourth failure starts SSE fallback for
+- `auto`: tries cached WebSocket first. Transport failures count toward the
+  existing session-scoped WebSocket budget. The fourth failure selects SSE for
   two minutes. Failed recovery probes step to three, four and at most five
-  minutes. Retry settings can stop a request before this budget is exhausted.
-  Recovery uses a fresh WebSocket and full local context, preserving an explicit
-  caller parent. Once SSE is selected, provider retries stay on SSE for that
-  request. A completed WebSocket success resets progression; only the recovery
-  owner clears its active deadline. One recovery request runs at a time per
+  minutes. Recovery uses a fresh WebSocket and full local context, preserving
+  an explicit caller parent. Once SSE is selected, that attempt stays on SSE.
+  A completed WebSocket success resets progression; only the recovery owner
+  clears its active deadline. One recovery request runs at a time per
   endpoint/session/header identity; concurrent requests use SSE until it finishes.
-  Cancellation does not count as a failure. Once any response event has arrived,
-  a failure is surfaced without replaying that request over SSE. Admitted durable
-  requests have stricter no-replay fences, even before the first response event.
+  Cancellation does not count as a failure. A new turn can use a confirmed
+  stored anchor when its identity and history still match.
   Ordinary API, protocol and local errors do not consume the transport budget or select SSE.
+
+## Transient network recovery
+
+This extension owns transient Responses network recovery for both `stream` and
+`streamSimple`, independent of Pi's ordinary provider retry count. It applies
+under explicit `sse`, `websocket`, `websocket-cached` and `auto`.
+
+Before any assistant output state exists, a transient network loss may start a
+fresh `response.create`, even when the prior send was ambiguous and might have
+reached the server. That duplicate execution and billing risk is deliberate,
+but bounded: the initial attempt may be followed by at most three recovery
+attempts. The waits use 1, 2 and 4 second bases plus bounded 0-500 ms jitter.
+When the host Responses API exposes `networkRetryDelayMs`, the plugin calls it
+exactly once for each wait and uses its clamped result as the whole delay;
+otherwise the plugin generates the bounded jitter itself. `response.created`
+alone is not output state.
+
+Once any text, reasoning or tool-call state exists, a fresh generation is never
+replayed. Explicit SSE can continue only by reattaching to the same response
+with the SDK's background replay `GET /responses/{id}?stream=true&starting_after=...`;
+those reattachments share the same recovery budget. If same-response
+reattachment is unavailable or exhausted, the partial output is terminal. WS
+responses have no such HTTP reattachment path here, so output-state loss is
+terminal without another create. Aborting the caller's signal stops the current
+wait and does not regenerate. Authentication failures and explicit API/protocol
+failures, including HTTP status responses and application error frames, neither
+regenerate nor consume this network recovery budget.
+
+Durable reference repair remains stricter: after a consumed reference repair,
+the logical request is terminal rather than regenerated.
 
 Before any response starts, a coded `websocket_connection_limit_reached` rejection
 allows one fresh-WebSocket retry, independent of `maxRetries`. Checkpoint-active

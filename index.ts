@@ -59,6 +59,9 @@ import {
   type ResponsesWebSocketBridge,
   wrapResponsesWebSocketStream,
 } from "./src/responses-websocket-fetch.ts";
+import { createNetworkRecoveryBudget, isBackgroundReplayGet, isTransientNetworkError, observeSseNetworkResponse,
+  type BridgeNetworkFailure, type NetworkRetryDelayMs } from "./src/network-recovery.ts";
+import { wrapNetworkRecoveryStream, type NetworkRecoveryAttempt } from "./src/recovery-stream.ts";
 
 const PROVIDER = "openai-api-extension";
 // Newer hosts require transcript-normalized tools/system messages; stock has no normalizer.
@@ -727,7 +730,16 @@ export function createOpenAIApiProvider(
     | { baseUrl: string; apiKey: string; models: readonly GatewayModel[]; checkedAt: number }
     | undefined;
   const api = openAIResponsesApi();
-  const replaySupported = "supportsBackgroundResponseReplay" in api && api.supportsBackgroundResponseReplay === true;
+  const apiCapabilities = api as typeof api & {
+    supportsBackgroundResponseReplay?: unknown;
+    supportsDelegatedResponseRecovery?: unknown;
+    networkRetryDelayMs?: NetworkRetryDelayMs;
+  };
+  const replaySupported = apiCapabilities.supportsBackgroundResponseReplay === true;
+  const delegatedRecovery = apiCapabilities.supportsDelegatedResponseRecovery === true;
+  const networkRetryDelay = typeof apiCapabilities.networkRetryDelayMs === "function"
+    ? apiCapabilities.networkRetryDelayMs.bind(api) as NetworkRetryDelayMs
+    : undefined;
   const replayOwnership = (transport: CheckpointOptions["transport"]): ResponseReplayOwnership => ({
     enabled: replaySupported && transport === "sse", requested: false,
     reason: replaySupported ? "bridge_owns_transport" : "host_unsupported",
@@ -738,7 +750,7 @@ export function createOpenAIApiProvider(
   const bridgeOptions = (model: GatewayModel, context: Context, options: CheckpointOptions, ancestry: ResponseAncestryState) => {
     const raw = Object.hasOwn(options, "responseCheckpointExclude") ? options.responseCheckpointExclude : getRawCheckpointExclude();
     const mode = Object.hasOwn(options, "responseCheckpointMode") ? options.responseCheckpointMode : getRawCheckpointMode();
-    return { ...options, fixedProxy, proxyCa: proxySnapshot?.proxyCa, responseAncestry: ancestry, footer, checkpoints: {
+    return { ...options, fixedProxy, proxyCa: proxySnapshot?.proxyCa, responseAncestry: ancestry, footer, networkRecoveryOwner: "plugin" as const, checkpoints: {
       enabled: checkpointsEnabled(model, { ...options, responseCheckpointMode: mode }, raw),
       candidate: checkpointCandidate(context),
       encodeOutput: (output: piAI.AssistantMessage) => encodeCheckpointOutput(api, model, context, output),
@@ -758,6 +770,72 @@ export function createOpenAIApiProvider(
     await options.onProviderStreamEvent?.(event, model);
     // SDK SSE start precedes decoding; only an accepted mapped provider event proves repair start.
     bridge.observeProviderEvent(event);
+  };
+  const responsesStream = (method: "stream" | "streamSimple", model: GatewayModel, context: Context,
+    suppliedOptions: Parameters<Provider<"openai-responses">["stream"]>[2]) => {
+    const blocked = blockedGatewayStream(model, proxySnapshot);
+    if (blocked) return blocked;
+    const options = { ...suppliedOptions, transport: suppliedOptions?.transport ?? "auto" };
+    const ancestry = responseAncestry(context);
+    const filteredContext = { ...context, messages: dropEmptyMessages(context.messages) };
+    const requestContext = normalizeContext?.(filteredContext) ?? filteredContext;
+    const budget = createNetworkRecoveryBudget(options.signal, networkRetryDelay);
+    const startAttempt = (): NetworkRecoveryAttempt => {
+      // The bridge owns transport and ancestry, including explicit SSE without opening WS.
+      const owned = bridgeOptions(model, context, options, ancestry);
+      const bridge = createResponsesWebSocketBridge(model, { ...owned, beforeNetworkRetry: (signal) => budget.beforeRetry(signal) });
+      const replay = replayOwnership(owned.transport);
+      let latestReplay: { failure?: BridgeNetworkFailure } | undefined;
+      const fetchWithRecoveryOwnership = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const replayGet = isBackgroundReplayGet(input, init);
+        if (replayGet && replaySupported && !delegatedRecovery) {
+          // Legacy Pi reattaches inside its own helper without a callback. The GET still
+          // passes through this fetch, so charge the same budget before it is sent.
+          if (!await budget.beforeRetry(options.signal)) {
+            throw new Error("Background response replay exhausted the plugin network recovery budget");
+          }
+        }
+        // A newer GET supersedes the POST and any earlier GET, including late read failures.
+        const operation: { failure?: BridgeNetworkFailure } = {};
+        if (replayGet) latestReplay = operation;
+        try {
+          const response = await bridge.fetch(input, init);
+          return replayGet
+            ? observeSseNetworkResponse(response, (error) => {
+              if (isTransientNetworkError(error)) {
+                operation.failure ??= { error, transport: "sse", sendStarted: true, phase: "stream" };
+              }
+            })
+            : response;
+        } catch (error) {
+          if (replayGet && isTransientNetworkError(error)) {
+            operation.failure ??= { error, transport: "sse", sendStarted: true, phase: "before_response" };
+          }
+          throw error;
+        }
+      };
+      const sdkOptions = { ...options, responseReplay: replay.enabled, transport: "sse" as const, fetch: fetchWithRecoveryOwnership,
+        maxRetries: 0,
+        responsesRecoveryOwner: "plugin",
+        ...(delegatedRecovery ? {
+          responsesRecoveryBeforeRetry: (signal?: AbortSignal) => budget.beforeRetry(signal ?? options.signal),
+        } : {}),
+        onTransport: undefined, onRequestPhase: undefined,
+        onPayload: payloadHook(bridge, owned.checkpoints.enabled, options.onPayload, replay),
+        onProviderStreamEvent: providerEventHook(bridge, options) };
+      const source = method === "stream"
+        ? api.stream(model, requestContext, sdkOptions)
+        : api.streamSimple(model, requestContext, sdkOptions);
+      return {
+        stream: wrapResponsesWebSocketStream(source, bridge, replay),
+        getNetworkFailure: () => latestReplay ? latestReplay.failure : bridge.getNetworkFailure(),
+        referenceRepairAttempted: () => bridge.referenceRepairAttempted(),
+      };
+    };
+    return redactAssistantStream(
+      wrapNetworkRecoveryStream(startAttempt, budget, options.signal),
+      ...proxySecrets, options.apiKey,
+    );
   };
   const provider: Provider<"openai-responses"> = {
     id: PROVIDER,
@@ -828,45 +906,8 @@ export function createOpenAIApiProvider(
         throw error;
       }
     },
-    stream: (model, context, options) => {
-      const blocked = blockedGatewayStream(model, proxySnapshot);
-      if (blocked) return blocked;
-      options = { ...options, transport: options?.transport ?? "auto" };
-      const ancestry = responseAncestry(context);
-      const filteredContext = { ...context, messages: dropEmptyMessages(context.messages) };
-      const requestContext = normalizeContext?.(filteredContext) ?? filteredContext;
-      // The bridge owns transport and ancestry, including explicit SSE without opening WS.
-      const owned = bridgeOptions(model, context, options, ancestry);
-      const bridge = createResponsesWebSocketBridge(model, owned);
-      const replay = replayOwnership(owned.transport);
-      const sdkOptions = { ...options, responseReplay: replay.enabled, transport: "sse" as const, fetch: bridge.fetch,
-        onTransport: undefined, onRequestPhase: undefined,
-        onPayload: payloadHook(bridge, owned.checkpoints.enabled, options.onPayload, replay),
-        onProviderStreamEvent: providerEventHook(bridge, options) };
-      return redactAssistantStream(
-        wrapResponsesWebSocketStream(api.stream(model, requestContext, sdkOptions), bridge, replay),
-        ...proxySecrets, options.apiKey,
-      );
-    },
-    streamSimple: (model, context, options) => {
-      const blocked = blockedGatewayStream(model, proxySnapshot);
-      if (blocked) return blocked;
-      options = { ...options, transport: options?.transport ?? "auto" };
-      const ancestry = responseAncestry(context);
-      const filteredContext = { ...context, messages: dropEmptyMessages(context.messages) };
-      const requestContext = normalizeContext?.(filteredContext) ?? filteredContext;
-      const owned = bridgeOptions(model, context, options, ancestry);
-      const bridge = createResponsesWebSocketBridge(model, owned);
-      const replay = replayOwnership(owned.transport);
-      const sdkOptions = { ...options, responseReplay: replay.enabled, transport: "sse" as const, fetch: bridge.fetch,
-        onTransport: undefined, onRequestPhase: undefined,
-        onPayload: payloadHook(bridge, owned.checkpoints.enabled, options.onPayload, replay),
-        onProviderStreamEvent: providerEventHook(bridge, options) };
-      return redactAssistantStream(
-        wrapResponsesWebSocketStream(api.streamSimple(model, requestContext, sdkOptions), bridge, replay),
-        ...proxySecrets, options.apiKey,
-      );
-    },
+    stream: (model, context, options) => responsesStream("stream", model, context, options),
+    streamSimple: (model, context, options) => responsesStream("streamSimple", model, context, options),
   };
   return provider;
 }

@@ -347,6 +347,43 @@ for (const frame of [
   assert.equal(h.frames.length, 2);
 });
 
+test("an unrelated stored anchor does not suppress fallback after four fresh 426 handshakes", async (t) => {
+  const h = await harness(t);
+  h.options.transport = "auto";
+  await h.turn();
+  await h.disconnect();
+  let posts = 0;
+  h.options.fetch = async () => {
+    posts++;
+    return new Response('data: {"type":"response.completed","response":{"id":"resp_fallback"}}\n\n',
+      { headers: { "content-type": "text/event-stream" } });
+  };
+  h.handshakeStatus = 426;
+  const unrelated = () => h.turn(body([user("unrelated")]));
+  for (let i = 0; i < 3; i++) await assert.rejects(unrelated());
+  assert.equal(posts, 0);
+  assert.equal((await unrelated()).responseId, "resp_fallback");
+  assert.equal(posts, 1);
+  assert.equal(h.frames.length, 1);
+});
+
+test("an interrupted upload cannot replay but the next turn can use the last confirmed anchor", async (t) => {
+  const h = await harness(t);
+  h.options.transport = "auto";
+  h.options.checkpoints.enabled = true;
+  const first = await h.turn();
+  h.behavior = (socket) => { socket.terminate(); return true; };
+  await assert.rejects(h.turn(extended(first.responseId)));
+  await assert.rejects(h.retryLast(extended(first.responseId)));
+  assert.equal(h.frames.length, 2);
+  assert.equal(h.httpRequests, 0);
+  h.behavior = undefined;
+  await h.turn(body([user("one"), assistant(first.responseId), user("different turn")]));
+  assert.deepEqual(h.frames.map(f => f.connection), [1, 1, 2]);
+  assert.equal(h.frames[2].body.previous_response_id, first.responseId);
+  assert.deepEqual(h.frames[2].body.input, [user("different turn")]);
+});
+
 test("ambiguous socket close never replays stored continuation", async (t) => {
   const h = await harness(t); const first = await h.turn(); await h.disconnect();
   h.behavior = (socket) => { socket.close(1011, "backend unavailable"); return true; };

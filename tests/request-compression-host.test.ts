@@ -99,8 +99,9 @@ test("Responses SSE bridge uses the complete host encoder and its response label
     const response = await bridge.fetch(`${baseUrl}/responses`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload),
     });
-    assert.equal(response, reply);
-    assert.equal(host.getRequestCompressionEncoding(response), "gzip");
+    assert.notEqual(response, reply, "network observation copies the SSE response stream");
+    assert.equal(host.getRequestCompressionEncoding(reply), "gzip");
+    assert.equal(host.getRequestCompressionEncoding(response), undefined, "the copied observer response is outside the host encoder's identity map");
     assert.equal(shared.getRequestCompressionEncoding(response), undefined);
     assert.deepEqual(labels, ["SSE host/gzip"]);
     assert.deepEqual(phases, ["-: request", "SSE host/gzip: waiting", "SSE host/gzip: waiting output"]);

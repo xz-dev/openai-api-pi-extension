@@ -21,6 +21,8 @@ import { createResponsesHttpFetch, getRequestCompressionEncoding, getWebSocketCo
 
 import { captureCheckpoint, hashCanonical, planCheckpoint, responseEventOutput, responseOutputItemsCapturable,
   type CheckpointCandidate, type ResponseCheckpoint } from "./response-checkpoints.ts";
+import { isTransientNetworkError, observeSseNetworkResponse, ResponsesWebSocketCloseError, ResponsesWebSocketTransportError,
+  type BridgeNetworkFailure } from "./network-recovery.ts";
 
 const SOCKET_TTL_MS = 5 * 60 * 1000;
 const ANCHOR_TTL_MS = 10 * 60 * 1000;
@@ -49,6 +51,7 @@ type Continuation = {
 type Connection = {
   ws: ResponsesWS;
   transportCauses: Set<unknown>;
+  sendStarted: boolean;
   busy: boolean;
   timer?: ReturnType<typeof setTimeout>;
   continuation?: Continuation;
@@ -59,6 +62,7 @@ type Pending = {
   idleTimeoutMs?: number;
   key?: string;
   keep: boolean;
+  networkFailure?: BridgeNetworkFailure;
   request: RequestBody;
   hasFullHistory: boolean;
   ancestry: ResponseAncestryState;
@@ -69,8 +73,6 @@ type Pending = {
   scopeHash?: string;
   // Whether the wire body actually carried the policy-owned store:true.
   sentStore?: boolean;
-  // The socket reached OPEN, so a queued frame was flushed to the server.
-  opened?: boolean;
   completion?: Record<string, unknown>;
   streamError?: unknown;
   onStreamError?: (error: unknown) => void;
@@ -97,6 +99,9 @@ type BridgeOptions = Pick<
   onTransport?: (transport: string | undefined, model: Model<"openai-responses">) => void | Promise<void>;
   onRequestPhase?: RequestPhaseObserver;
   footer?: RequestFooter;
+  // The provider-level recovery loop owns retry/fallback generation attempts.
+  networkRecoveryOwner?: "plugin";
+  beforeNetworkRetry?: (signal?: AbortSignal) => Promise<boolean>;
 };
 
 type RoutedBridgeOptions = BridgeOptions & { websocketProxy?: string };
@@ -206,12 +211,14 @@ function createConnection(model: Model<"openai-responses">, options: RoutedBridg
   const transportCauses = new Set<unknown>();
   ws.socket.on("error", (error) => transportCauses.add(error));
   const send = ws.socket.send.bind(ws.socket);
+  // The SDK queues during CONNECTING. Both queued and direct sends reach this boundary.
   ws.socket.send = (data) => {
+    connection.sendStarted = true;
     try { send(data); }
     catch (error) { transportCauses.add(error); throw error; }
   };
   ws.socket.once("open", () => compression.recordNegotiated((ws.socket as NodeWebSocket).platformSocket.extensions));
-  const connection: Connection = { ws, transportCauses, busy: true, anchorGeneration: {} };
+  const connection: Connection = { ws, transportCauses, sendStarted: false, busy: true, anchorGeneration: {} };
   // The request iterator drops its error listener on cleanup; the connection must still own late errors.
   ws.on("error", () => closeConnection(key, connection, "socket error"));
   return connection;
@@ -242,8 +249,6 @@ function acquire(
   return { connection, key, keep };
 }
 
-class ResponsesWebSocketTransportError extends Error {}
-
 function socketError(pending: Pending, error: unknown): unknown {
   if (error instanceof WebSocketError && error.error === undefined
     && (pending.connection.transportCauses.has(error.cause)
@@ -259,17 +264,6 @@ function isConnectionLimitError(error: unknown): boolean {
   const nested = event.error && typeof event.error === "object" ? event.error as Record<string, unknown> : undefined;
   const code = typeof event.code === "string" ? event.code : nested?.code;
   return code === "websocket_connection_limit_reached";
-}
-
-class ResponsesWebSocketCloseError extends ResponsesWebSocketTransportError {
-  code: number;
-  reason: string;
-
-  constructor(code: number, reason: string) {
-    super(`Responses WebSocket closed (${code}): ${reason}`);
-    this.code = code;
-    this.reason = reason;
-  }
 }
 
 // Any status other than 400, a non-invalid-request type or an auth-like code
@@ -434,7 +428,7 @@ async function firstMessage(pending: Pending, signal: AbortSignal): Promise<Resp
     while (true) {
       const item = await nextItem(pending);
       if (item.done) throw new ResponsesWebSocketTransportError("Responses WebSocket closed before response started");
-      if (item.value.type === "open") { pending.opened = true; pending.onSent?.(); }
+      if (item.value.type === "open") pending.onSent?.();
       if (item.value.type === "error") throw socketError(pending, item.value.error);
       if (item.value.type === "raw") throw new Error("Invalid Responses WebSocket frame");
       if (item.value.type === "close") throw new ResponsesWebSocketCloseError(item.value.code, item.value.reason);
@@ -485,6 +479,9 @@ function streamResponse(pending: Pending, first: ResponseStreamEvent, signal: Ab
           controller.enqueue(encoder.encode("data: [DONE]\n\n"));
           controller.close();
         } catch (error) {
+          if (isTransientNetworkError(error)) {
+            pending.networkFailure = { error, transport: "websocket", sendStarted: true, phase: "stream" };
+          }
           pending.streamError = error;
           pending.onStreamError?.(error);
           controller.error(error);
@@ -507,6 +504,8 @@ export type ResponsesWebSocketBridge = {
   prepare(payload: unknown, prepareRequest?: (payload: unknown) => Promise<Request>): unknown | Promise<unknown>;
   observeProviderEvent(event: unknown): void;
   observeOutput: ReturnType<typeof createRequestProgress>["observeOutput"];
+  getNetworkFailure(): BridgeNetworkFailure | undefined;
+  referenceRepairAttempted(): boolean;
   fetch: typeof globalThis.fetch;
   finish(output: AssistantMessage): Promise<void>;
 };
@@ -538,8 +537,12 @@ export function createResponsesWebSocketBridge(
   let wireAncestry = options.responseAncestry ?? "legacy";
   // Provider retries reuse this bridge; a failed repair must stay terminal.
   let terminalRepairFailure: { error: unknown; response?: () => Response } | undefined;
+  let uncertain: { phase: "before_first_event" | "after_first_event"; code?: number; deadline?: boolean } | undefined;
+  let handshakeRejection: number | undefined;
+  let parentRejected = false;
   let referenceRepairAttempted = false;
   let referenceRepairStarted = false;
+  let networkFailure: BridgeNetworkFailure | undefined;
   let prepared: { full: RequestBody; payload: RequestBody; chain: RequestBody; key: string; scope: string; previous: Continuation;
     connection?: Connection; generation?: object } | undefined;
   let coldPrepared: { full: RequestBody; payload: RequestBody; plan: NonNullable<Awaited<ReturnType<typeof planCheckpoint>>>;
@@ -553,7 +556,7 @@ export function createResponsesWebSocketBridge(
   let connectionLimitRetried = false;
   // Compression applies only at the real HTTP send; WS/JSON bridge input stays raw.
   const fallbackFetch = createResponsesHttpFetch(options.fetch, options.env, options.fixedProxy, options.proxyCa,
-    observer ? (encoding) => report("waiting", transportLabel("SSE", encoding)) : undefined);
+    observer ? (encoding) => report("waiting", transportLabel("SSE", encoding)) : undefined, options.beforeNetworkRetry);
   const statusKey = transportKey(model.baseUrl, options.sessionId);
   // Both recovery policies bind to effective wire identity, never an unused API key.
   let checkpointKey = statusKey;
@@ -633,9 +636,16 @@ export function createResponsesWebSocketBridge(
     return state;
   };
 
+  const markNetworkFailure = (error: unknown, transport: "websocket" | "sse", sendStarted: boolean,
+    phase: BridgeNetworkFailure["phase"]) => {
+    if (!isTransientNetworkError(error)) return;
+    networkFailure = { error, transport, sendStarted, phase, referenceRepairAttempted };
+  };
+
   // SSE is a hard checkpoint gate: drop the policy-owned store:true (a hook's
   // explicit store:false and a caller parent pass through unchanged).
   const sseFetch = async (fallbackRequest: Request, input?: RequestInfo | URL, init?: RequestInit) => {
+    networkFailure = undefined;
     const body = JSON.parse(await fallbackRequest.text()) as RequestBody;
     wireAncestry = body.previous_response_id != null ? "server-dependent" : options.responseAncestry ?? "legacy";
     if (body.previous_response_id != null) clearAnchor(true);
@@ -648,12 +658,18 @@ export function createResponsesWebSocketBridge(
     const wireRequest = new Request(fallbackRequest, { body: JSON.stringify(body) });
     if (!options.fetch) negotiateSseResponse(wireRequest);
     // Preserve the SDK's URL/init send shape for caller fetch and shared compression.
-    const response = input === undefined ? await fallbackFetch(wireRequest)
-      : await fallbackFetch(input, { ...init, headers: wireRequest.headers, body: JSON.stringify(body) });
+    let response: Response;
+    try {
+      response = input === undefined ? await fallbackFetch(wireRequest)
+        : await fallbackFetch(input, { ...init, headers: wireRequest.headers, body: JSON.stringify(body) });
+    } catch (error) {
+      markNetworkFailure(error, "sse", true, "before_response");
+      throw error;
+    }
     const transport = transportLabel("SSE", getRequestCompressionEncoding(response));
     if (response.ok) report("waiting output", transport);
     await notifyTransport(transport);
-    return response;
+    return observeSseNetworkResponse(response, (error) => markNetworkFailure(error, "sse", true, "stream"));
   };
 
   return {
@@ -940,8 +956,10 @@ export function createResponsesWebSocketBridge(
             report("waiting", wsLabel());
           };
           request.signal.throwIfAborted();
+          acquired.connection.sendStarted = false;
+          networkFailure = undefined;
           pending.connection.ws.send({ type: "response.create", ...body } as ResponsesClientEvent);
-          if (socket.readyState === 1) { pending.opened = true; pending.onSent(); }
+          if (socket.readyState === 1) pending.onSent();
           try {
             request.signal.throwIfAborted();
             const first = await firstMessage(pending, request.signal);
@@ -958,7 +976,16 @@ export function createResponsesWebSocketBridge(
           } catch (error) {
             // ResponsesWS queues send() until OPEN: a failed handshake never
             // transmitted the frame, so auto may still fall back to SSE.
-            durableSent ||= durable && pending.opened === true;
+            const sendStarted = pending.connection.sendStarted;
+            markNetworkFailure(error, "websocket", sendStarted, "before_response");
+            durableSent ||= durable && sendStarted;
+            // A stale live socket can fail before dispatch. Keep the matching stored
+            // anchor for the host's next attempt instead of forcing full-history recovery.
+            const previous = acquired.connection.continuation;
+            if (!sendStarted && acquired.key && previous && previous.expiresAt === undefined
+              && anchors.get(acquired.key)?.responseId === previous.responseId) {
+              storedAnchorAttempted = true;
+            }
             const hasFullHistory = pending.hasFullHistory;
             closeConnection(pending.key, pending.connection, "request failed");
             pending = undefined;
@@ -998,6 +1025,18 @@ export function createResponsesWebSocketBridge(
                 continue;
               }
             }
+            // Classify only the final attempt, after any explicitly permitted repair.
+            if (error instanceof ResponsesWebSocketTransportError && !options.signal?.aborted) {
+              if (isInvalidPreviousResponseIdError(error)) {
+                parentRejected = true;
+              } else if (sendStarted) {
+                uncertain = { phase: "before_first_event", ...(error instanceof ResponsesWebSocketCloseError ? { code: error.code } : {}),
+                  ...(request.signal.aborted || error.message.includes("idle timeout") ? { deadline: true } : {}) };
+              } else {
+                const status = /^Unexpected server response: (401|403)$/.exec(error.message);
+                if (status) handshakeRejection = Number(status[1]);
+              }
+            }
             connectionLimitFailure = connectionLimitBeforeStart;
             throw error;
           }
@@ -1009,6 +1048,13 @@ export function createResponsesWebSocketBridge(
         }
         // Unsent/aborted probes only release; rejection plus failed repair advances once.
         if (checkpointProbe?.attempted && !request.signal.aborted) openCheckpointCooldown();
+        if (uncertain || handshakeRejection || parentRejected) {
+          // Freeze subsequent provider fetches. Cooldown only applies to later calls.
+          terminalRepairFailure = { error };
+          if (uncertain && !request.signal.aborted && !durableSent && !storedAnchorAttempted && !referenceRepairAttempted) recordFailure();
+          releaseProbes();
+          throw error;
+        }
         const transportFailure = error instanceof ResponsesWebSocketTransportError;
         if (referenceRepairAttempted || (!connectionLimitFailure && (!transportFailure || durableSent || storedAnchorAttempted))) {
           terminalRepairFailure = { error };
@@ -1030,8 +1076,17 @@ export function createResponsesWebSocketBridge(
           throw error;
         }
         const failure = recordFailure();
-        // Native outer retry owner gets three WS retries before SSE; failed repairs stay terminal.
-        if (referenceRepairAttempted || (failure && failure.retryAt === 0)) {
+        if (options.networkRecoveryOwner === "plugin") {
+          // An explicit upgrade refusal or connection-limit rejection establishes
+          // that no inference started. A lost create never takes this shortcut.
+          const refused = !wireAccepted && ((!failure && connectionLimitFailure) ||
+            (error instanceof ResponsesWebSocketTransportError && /^Unexpected server response: 426$/.test(error.message)));
+          if (!refused || referenceRepairAttempted || !await options.beforeNetworkRetry?.(request.signal)) {
+            releaseProbes();
+            throw error;
+          }
+        }
+        if (referenceRepairAttempted || (!options.networkRecoveryOwner && failure && failure.retryAt === 0)) {
           releaseProbes();
           throw error;
         }
@@ -1041,6 +1096,12 @@ export function createResponsesWebSocketBridge(
         return sseFetch(fallbackRequest);
       }
     },
+    getNetworkFailure() {
+      return networkFailure;
+    },
+    referenceRepairAttempted() {
+      return referenceRepairAttempted;
+    },
     observeProviderEvent(event) {
       if (referenceRepairAttempted && event && typeof event === "object" && "type" in event
         && typeof event.type === "string" && event.type.length > 0 && event.type !== "error" && event.type !== "response.failed") {
@@ -1049,12 +1110,33 @@ export function createResponsesWebSocketBridge(
     },
     observeOutput,
     async finish(output) {
+      if (pending?.networkFailure) {
+        networkFailure = { ...pending.networkFailure, referenceRepairAttempted };
+      }
       options.signal?.removeEventListener("abort", clearFooter);
       clearFooter();
       if (output.api === "openai-responses" && output.stopReason === "error"
         && referenceRepairStarted && !options.signal?.aborted) {
         // Classification only: raw errors can carry credentials outside top-level redaction.
         appendAssistantMessageDiagnostic(output, { type: "provider_reference_repair_terminal", timestamp: Date.now() });
+      }
+      if (output.stopReason === "error" && !options.signal?.aborted) {
+        const failure = pending?.streamError;
+        if (failure instanceof ResponsesWebSocketTransportError) {
+          uncertain = { phase: "after_first_event", ...(failure instanceof ResponsesWebSocketCloseError ? { code: failure.code } : {}),
+            ...(failure.message.includes("idle timeout") ? { deadline: true } : {}) };
+        }
+        if (uncertain) {
+          // Older Pi versions only inspect the text. Avoid their transient-error patterns.
+          const stage = uncertain.phase === "before_first_event" ? "before first event" : "after first event";
+          const reason = uncertain.deadline ? "deadline reached" : uncertain.code ? `(${uncertain.code}) interrupted` : "interrupted";
+          output.errorMessage = `Responses WS ${reason} ${stage}; outcome unknown. Check before resubmitting.`;
+          appendAssistantMessageDiagnostic(output, { type: "provider_ws_execution_unknown", timestamp: Date.now(), details: uncertain });
+        } else if (parentRejected) {
+          output.errorMessage = `Responses WS (1008): ${MESSAGE_ID_REJECTION}`;
+        } else if (handshakeRejection) {
+          output.errorMessage = `Responses WS handshake rejected (HTTP ${handshakeRejection})`;
+        }
       }
       recordResponseAncestry(output, pending?.ancestry ?? wireAncestry);
       if (!pending) { releaseProbes(); return; }

@@ -541,7 +541,7 @@ function executionFault(h: Awaited<ReturnType<typeof harness>>, socket: any, mod
 }
 
 for (const transport of ["auto", "websocket-cached"] as const) for (const maxRetries of [0, 1, 2]) {
-  for (const mode of ["ambiguous", "partial", "auth", "policy"]) test(`durable initial full ${mode}/${transport}/retries${maxRetries}: no replay`, async (t) => {
+  for (const mode of ["ambiguous", "partial", "auth", "policy"]) test(`durable initial full ${mode}/${transport}/retries${maxRetries}: ${mode === "ambiguous" ? "network recovery exhausts its budget" : "no replay"}`, async (t) => {
     const h = await harness(t);
     h.behavior = (socket) => { executionFault(h, socket, mode); return true; };
     const output: any = await h.makeModels()[maxRetries % 2 ? "streamSimple" : "stream"](h.model,
@@ -551,8 +551,8 @@ for (const transport of ["auto", "websocket-cached"] as const) for (const maxRet
     assert.deepEqual(h.frames[0].input, [input("one")]);
     assert.equal(h.frames[0].previous_response_id, undefined);
     assert.equal(h.frames[0].store, true);
-    assert.equal(h.frames.length, 1);
-    assert.equal(h.generations, mode === "auth" || mode === "policy" ? 0 : 1);
+    assert.equal(h.frames.length, mode === "ambiguous" ? 4 : 1);
+    assert.equal(h.generations, mode === "auth" || mode === "policy" ? 0 : mode === "ambiguous" ? 4 : 1);
     assert.equal(h.httpFrames.length, 0);
   });
   for (const mode of ["ambiguous", "partial", "auth"]) test(`failed durable repair ${mode}/${transport}/retries${maxRetries} is terminal only for this request`, async (t) => {
@@ -588,7 +588,7 @@ for (const transport of ["auto", "websocket-cached"] as const) for (const maxRet
   });
 }
 
-for (const transport of ["auto", "websocket-cached"] as const) for (const maxRetries of [0, 1, 2]) test(`owned durable delta ambiguous/${transport}/retries${maxRetries}: no repair or replay`, async (t) => {
+for (const transport of ["auto", "websocket-cached"] as const) for (const maxRetries of [0, 1, 2]) test(`owned durable delta ambiguous/${transport}/retries${maxRetries}: no repair; network recovery exhausts fresh creates`, async (t) => {
   const h = await harness(t);
   const options = { ...h.options, transport, maxRetries };
   const first: any = await h.makeModels().stream(h.model, { messages: [user("one")] }, options).result();
@@ -599,8 +599,8 @@ for (const transport of ["auto", "websocket-cached"] as const) for (const maxRet
   assert.equal(failed.stopReason, "error");
   assert.equal(failed.responseCheckpoint, undefined);
   assert.deepEqual(h.frames[1], { ...h.frames[0], previous_response_id: first.responseId, input: [input("two")] });
-  assert.equal(h.frames.length, 2);
-  assert.equal(h.generations, 2);
+  assert.equal(h.frames.length, 5, "first success plus initial delta and three recovery creates");
+  assert.equal(h.generations, 5);
   assert.equal(h.httpFrames.length, 0);
 });
 
@@ -881,11 +881,12 @@ for (const method of ["stream", "streamSimple"] as const) test(`${method}: SSE c
   const h = await harness(t);
   h.handshakeStatus = 503;
   const options = { ...h.options, maxRetries: 0, responseCheckpointExclude: ["*"] };
-  for (let i = 0; i < 4; i++) {
-    const output: any = await h.makeModels()[method](h.model, { messages: [user(`auto ${i}`)] }, options).result();
-    assert.equal(output.stopReason, i === 3 ? "stop" : "error");
-    assert.equal(output.responseAncestry, "local");
-  }
+  const exhausted: any = await h.makeModels()[method](h.model, { messages: [user("auto network failure")] }, options).result();
+  assert.equal(exhausted.stopReason, "error");
+  assert.equal(exhausted.responseAncestry, "local");
+  const fallback: any = await h.makeModels()[method](h.model, { messages: [user("auto fallback")] }, options).result();
+  assert.equal(fallback.stopReason, "stop", fallback.errorMessage);
+  assert.equal(fallback.responseAncestry, "local");
   assert.equal(h.httpFrames.length, 1, "ordinary local auto request keeps allowed SSE fallback");
   const caller: any = await h.makeModels()[method](h.model, { messages: [user("delta")] }, {
     ...options, transport: "sse", onPayload: (payload: any) => ({ ...payload, previous_response_id: "external-root", store: false }),

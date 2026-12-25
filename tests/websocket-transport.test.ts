@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { once } from "node:events";
 import OpenAI from "openai";
+import { ResponsesWS } from "openai/resources/responses/ws";
 import { WebSocketError } from "openai/resources/responses/internal-base";
 import { createServer, type Server } from "node:http";
 import { WebSocketServer } from "ws";
@@ -253,7 +254,7 @@ for (const status of [400, 401, 429, 503]) {
 }
 
 for (const transport of ["auto", "websocket", "websocket-cached"] as const) {
-  test(`pre-output application status 429 preserves ${transport} connection-limit recovery`, { timeout: 5_000 }, async () => {
+  test(`pre-output application status 429 permits only the ${transport} connection-limit retry`, { timeout: 5_000 }, async () => {
     const requests: Array<Record<string, unknown>> = [];
     let httpRequests = 0;
     const upstream = await server((body, _connection, socket) => {
@@ -266,11 +267,10 @@ for (const transport of ["auto", "websocket", "websocket-cached"] as const) {
       { messages: [{ role: "user", content: "ping", timestamp: 1 }] },
       { apiKey: "bridge-key", transport, sessionId: `application-limit-${transport}`, maxRetries: 1,
         fetch: async () => { httpRequests++; throw new Error("unexpected HTTP replay"); } }).result();
-    assert.equal(output.stopReason, "stop", output.errorMessage);
-    assert.equal(requests.length, 3, "one special fresh retry, then one genuine provider retry");
-    assert.equal(upstream.connections, 3);
+    assert.equal(output.stopReason, "error", "explicit API failures do not regenerate after the special retry");
+    assert.equal(requests.length, 2, "one special fresh retry, then terminal explicit 429");
+    assert.equal(upstream.connections, 2);
     assert.deepEqual(requests[1], requests[0]);
-    assert.deepEqual(requests[2], requests[0]);
     assert.equal(httpRequests, 0);
   });
 }
@@ -659,15 +659,15 @@ test("websocket-cached stops repeating an incompatible msg_* anchor after one re
   );
 });
 
-// Neither an unrelated policy/auth 1008 nor a bare ambiguous close may
-// trigger blind inference replay: the request must surface the failure once
-// without a same-request WS retry.
+// A policy/auth 1008 remains terminal. A bare ambiguous close has no output
+// state, so plugin-owned network recovery may send a fresh create; the
+// duplicate-execution risk is explicit and bounded by the shared retry budget.
 for (const scenario of ["policy-1008", "ambiguous-close"] as const) {
-  test(`websocket-cached does not replay a continuation on ${scenario}`, async () => {
+  test(`websocket-cached ${scenario === "ambiguous-close" ? "uses a bounded fresh create" : "does not replay a continuation"} on ${scenario}`, async () => {
     const requests: Array<{ body: Record<string, unknown>; connection: number }> = [];
     const upstream = await server((body, connection, socket) => {
       requests.push({ body, connection });
-      if (body.previous_response_id) {
+      if (body.previous_response_id && requests.length === 2) {
         if (scenario === "policy-1008") {
           socket.send(JSON.stringify({
             type: "error",
@@ -704,10 +704,17 @@ for (const scenario of ["policy-1008", "ambiguous-close"] as const) {
       },
       options,
     ).result();
-    assert.equal(second.stopReason, "error");
-    // Exactly one WS request for the failed turn: no replayed generation.
-    assert.equal(requests.length, 2);
-    assert.equal(upstream.connections, 1);
+    if (scenario === "ambiguous-close") {
+      assert.equal(second.stopReason, "stop", second.errorMessage);
+      assert.equal(requests.length, 3, "failed continuation plus one fresh full recovery create");
+      assert.equal(requests[2]?.body.previous_response_id, "resp_1", "fresh recovery preserves explicit ancestry");
+      assert.deepEqual(requests[2]?.body, requests[1]?.body, "fresh recovery repeats the same logical create payload");
+      assert.equal(upstream.connections, 2);
+    } else {
+      assert.equal(second.stopReason, "error");
+      assert.equal(requests.length, 2, "policy rejection never regenerates");
+      assert.equal(upstream.connections, 1);
+    }
   });
 }
 
@@ -796,9 +803,31 @@ test("websocket-cached fails closed when a caller-supplied parent is rejected", 
     },
   ).result();
   assert.equal(output.stopReason, "error");
+  assert.match(output.errorMessage ?? "", /1008.*previous_response_id/);
+  assert.doesNotMatch(output.errorMessage ?? "", /outcome unknown/i);
   assert.equal(requests.length, 1, "caller-owned reference must not be replayed");
   assert.equal(requests[0]?.previous_response_id, "msg_caller_parent");
   assert.equal(generations, 0);
+});
+
+test("a rejected WS parent cannot mask the repair's 401", async () => {
+  const requests: Record<string, unknown>[] = [];
+  const upstream = await server((body, _connection, socket) => {
+    requests.push(body);
+    if (requests.length === 1) completed(socket, "resp_old", "previous");
+    else if (body.previous_response_id) socket.close(1008, "previous_response_id must be a response.id (resp_*), not a message id");
+    else socket.send(JSON.stringify({ type: "error", status: 401, error: { code: "invalid_api_key", message: "repair rejected" } }));
+  });
+  const provider = createOpenAIApiProvider();
+  const opts = { apiKey: "bridge-key", sessionId: "repair-401", transport: "websocket-cached" as const, maxRetries: 1 };
+  const first = { role: "user" as const, content: "one", timestamp: 1 };
+  const previous = await provider.streamSimple(model(upstream.baseUrl), { messages: [first] }, opts).result();
+  const result = await provider.streamSimple(model(upstream.baseUrl),
+    { messages: [first, previous, { role: "user", content: "two", timestamp: 2 }] }, opts).result();
+  assert.deepEqual(requests.map(body => body.previous_response_id), [undefined, "resp_old", undefined]);
+  assert.equal(result.stopReason, "error");
+  assert.match(result.errorMessage ?? "", /401.*repair rejected/);
+  assert.ok(!result.diagnostics?.some(d => d.type === "provider_ws_execution_unknown"));
 });
 
 for (const scenario of ["explicit", "implicit", "inherited"] as const) {
@@ -898,7 +927,69 @@ for (const transport of ["auto", "websocket-cached"] as const) {
   }
 }
 
-test("auto cached failure uses native WS retry budget and next request recovers with full context", async () => {
+for (const entry of ["stream", "streamSimple"] as const) {
+  for (const stage of ["before event", "after event"] as const) {
+    test(`${entry} allows bounded fresh creates after WS send ${stage} without output`, async () => {
+      let creates = 0;
+      let posts = 0;
+      const upstream = await server((_body, _connection, socket) => {
+        creates++;
+        if (stage === "before event") socket.terminate();
+        else socket.send(JSON.stringify({ type: "response.created", response: { id: "resp_started" } }), () => socket.terminate());
+      });
+      const provider = createOpenAIApiProvider();
+      const result = await provider[entry](model(upstream.baseUrl),
+        { messages: [{ role: "user", content: "once", timestamp: 1 }] }, {
+          transport: "auto", apiKey: "bridge-key", maxRetries: 1, responseCheckpointExclude: ["*"],
+          ...(entry === "stream" ? { sessionId: "one-create" } : {}),
+          fetch: async () => { posts++; throw new Error("unexpected fallback"); },
+        }).result();
+      assert.deepEqual([creates, posts], [4, 0], "initial send plus three network-recovery creates");
+      assert.equal(result.stopReason, "error");
+      assert.match(result.errorMessage ?? "", /after 4 transport attempts/);
+    });
+  }
+}
+
+test("a partial upload uses the bounded no-output network recovery budget", { timeout: 12_000 }, async () => {
+  const fallback = await sseServer("unexpected replay");
+  const wss = new WebSocketServer({ server: fallback.server });
+  servers.push(wss);
+  let connections = 0;
+  let bytes = 0;
+  let creates = 0;
+  wss.on("connection", (socket, req) => {
+    connections++;
+    socket.on("message", () => creates++);
+    req.socket.once("data", chunk => { bytes += chunk.length; req.socket.destroy(); });
+  });
+  const result = await createOpenAIApiProvider().streamSimple(model(fallback.baseUrl),
+    { messages: [{ role: "user", content: "a".repeat(1024 * 1024), timestamp: 1 }] },
+    { apiKey: "bridge-key", transport: "auto", maxRetries: 1, responseCheckpointExclude: ["*"] }).result();
+  assert.ok(bytes > 0, "the upload had started before every network loss");
+  assert.deepEqual([connections, creates, fallback.requests], [4, 0, 0]);
+  assert.equal(result.stopReason, "error");
+  assert.match(result.errorMessage ?? "", /after 4 transport attempts/);
+});
+
+for (const status of [401, 403]) {
+  test(`WS handshake ${status} is terminal without HTTP fallback`, async () => {
+    const fallback = await sseServer("unexpected replay");
+    let upgrades = 0;
+    fallback.server.on("upgrade", (_req, socket) => {
+      upgrades++;
+      socket.end(`HTTP/1.1 ${status} Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    });
+    const result = await createOpenAIApiProvider().streamSimple(model(fallback.baseUrl),
+      { messages: [{ role: "user", content: "one", timestamp: 1 }] },
+      { apiKey: "bridge-key", transport: "auto", maxRetries: 1 }).result();
+    assert.equal(result.stopReason, "error");
+    assert.match(result.errorMessage ?? "", new RegExp(`HTTP ${status}`));
+    assert.deepEqual([upgrades, fallback.requests], [1, 0]);
+  });
+}
+
+test("auto cached failure recovers once within the logical request with full context", async () => {
   const requests: Array<{ body: Record<string, unknown>; connection: number }> = [];
   let sseFallbacks = 0;
   const upstream = await server((body, connection, socket) => {
@@ -918,16 +1009,11 @@ test("auto cached failure uses native WS retry budget and next request recovers 
     apiKey: "bridge-key",
     fetch: async () => {
       sseFallbacks++;
-      return new Response(
-        responseEvents("resp_sse", "fallback ok").map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
-        { headers: { "content-type": "text/event-stream" } },
-      );
+      throw new Error("unexpected SSE fallback");
     },
     samplingParams: { previous_response_id: "caller-provided" },
     transport: "auto" as const,
     sessionId: "cached-fresh-recovery",
-    // Transport-only fixture: default checkpoint mode "always" would fence the
-    // post-send replay this test exercises, so durable checkpoints opt out.
     responseCheckpointExclude: ["*"],
     websocketConnectTimeoutMs: 1_000,
   };
@@ -941,17 +1027,7 @@ test("auto cached failure uses native WS retry budget and next request recovers 
     first,
     { role: "user" as const, content: "two", timestamp: 2 },
   ];
-  const fallback = await provider.streamSimple(model(upstream.baseUrl), { messages }, options).result();
-  assert.equal(fallback.stopReason, "error", "first transport failure remains within native WS retry budget");
-  assert.equal(sseFallbacks, 0);
-  assert.equal(upstream.connections, 1);
-  assert.equal(requests.length, 2);
-
-  const recovered = await provider.streamSimple(
-    model(upstream.baseUrl),
-    { messages: [...messages, fallback, { role: "user", content: "three", timestamp: 3 }] },
-    options,
-  ).result();
+  const recovered = await provider.streamSimple(model(upstream.baseUrl), { messages }, options).result();
 
   assert.equal(recovered.stopReason, "stop", recovered.errorMessage ?? "Fresh WebSocket recovery failed");
   assert.equal(recovered.content[0]?.text, "fresh recovery");
@@ -965,12 +1041,12 @@ test("auto cached failure uses native WS retry budget and next request recovers 
   assert.equal(requests[2]?.body.previous_response_id, "caller-provided", "fresh recovery preserves explicit caller ancestry");
   const freshInput = requests[2]?.body.input;
   assert.ok(Array.isArray(freshInput));
-  assert.ok(freshInput.length > 1);
+  assert.ok(freshInput.length > 1, "fresh recovery sends complete local context");
   assert.equal((freshInput[0] as { role?: unknown }).role, "user");
-  assert.deepEqual(freshInput.at(-1), { role: "user", content: [{ type: "input_text", text: "three" }] });
+  assert.deepEqual(freshInput.at(-1), { role: "user", content: [{ type: "input_text", text: "two" }] });
 });
 
-test("auto cached and fresh failures exhaust three WS retries before SSE cooldown", async (context) => {
+test("auto starts SSE cooldown only for later calls after four sent requests disconnect", async (context) => {
   context.mock.timers.enable({ apis: ["Date"], now: 0 });
   const fallback = await sseServer("fallback ok");
   const wss = new WebSocketServer({ noServer: true });
@@ -996,8 +1072,7 @@ test("auto cached and fresh failures exhaust three WS retries before SSE cooldow
     apiKey: "bridge-key",
     transport: "auto" as const,
     sessionId: "cached-fresh-sse-fallback",
-    // Transport-only fixture: default checkpoint mode "always" would fence the
-    // post-send replay this test exercises, so durable checkpoints opt out.
+    // No-output transient loss permits bounded fresh creates; SSE cooldown applies to later calls.
     responseCheckpointExclude: ["*"],
     websocketConnectTimeoutMs: 1_000,
   };
@@ -1019,26 +1094,18 @@ test("auto cached and fresh failures exhaust three WS retries before SSE cooldow
   ).result();
 
   assert.equal(fallbackOutput.stopReason, "error");
-  assert.equal(upgradeAttempts, 1);
-  assert.equal(connections, 1);
-  assert.equal(websocketRequests, 2);
+  assert.equal(upgradeAttempts, 4, "the logical request spent its initial plus three recovery creates");
+  assert.equal(connections, 4);
+  assert.equal(websocketRequests, 5);
   assert.equal(fallback.requests, 0);
   const request = () => provider.streamSimple(model(fallback.baseUrl),
     { messages: [{ role: "user", content: "fresh retry", timestamp: 3 }] }, { ...options, maxRetries: 0 }).result();
-  for (let i = 0; i < 2; i++) assert.equal((await request()).stopReason, "error");
-  assert.equal(upgradeAttempts, 3);
-  assert.equal(fallback.requests, 0);
   assert.equal((await request()).stopReason, "stop");
-  assert.equal(upgradeAttempts, 4);
-  assert.equal(connections, 4);
-  assert.equal(websocketRequests, 5);
+  assert.equal(upgradeAttempts, 4, "the next logical call starts on SSE during cooldown");
   assert.equal(fallback.requests, 1);
-  await request();
-  assert.equal(upgradeAttempts, 4);
-  assert.equal(fallback.requests, 2);
 });
 
-test("auto keeps provider retries on SSE; only next post-cooldown request probes WS", async (context) => {
+test("auto does not regenerate an explicit SSE 503; only the next post-cooldown request probes WS", async (context) => {
   context.mock.timers.enable({ apis: ["Date"], now: 0 });
   const fallback = await sseServer("fallback ok");
   const wss = new WebSocketServer({ noServer: true });
@@ -1073,13 +1140,13 @@ test("auto keeps provider retries on SSE; only next post-cooldown request probes
     { ...options, maxRetries },
   ).result();
 
-  for (let i = 0; i < 3; i++) assert.equal((await request(0)).stopReason, "error");
+  assert.equal((await request(0)).stopReason, "error");
+  assert.equal(upgradeAttempts, 4, "one logical WS failure spends the transient recovery budget");
   const first = await request();
-  assert.equal(first.stopReason, "stop", first.errorMessage);
-  assert.equal(first.content[0]?.text, "fallback ok");
-  assert.equal(fetchAttempts, 2, "Pi still retries a retryable SSE response");
-  assert.equal(upgradeAttempts, 4, "provider retry must remain SSE within the same logical request");
-  assert.equal(fallback.requests, 1);
+  assert.equal(first.stopReason, "error", "explicit SSE status remains terminal");
+  assert.equal(fetchAttempts, 1, "plugin recovery never regenerates an explicit API failure");
+  assert.equal(upgradeAttempts, 4, "the SSE attempt stays on SSE within the same logical request");
+  assert.equal(fallback.requests, 0);
 
   websocketAvailable = true;
   context.mock.timers.tick(120_000);
@@ -1087,7 +1154,7 @@ test("auto keeps provider retries on SSE; only next post-cooldown request probes
   assert.equal(recovered.stopReason, "stop", recovered.errorMessage);
   assert.equal(recovered.content[0]?.text, "websocket recovered");
   assert.equal(upgradeAttempts, 5, "only a post-cooldown real request may probe a fresh WebSocket");
-  assert.equal(fetchAttempts, 2);
+  assert.equal(fetchAttempts, 1);
 });
 
 test("auto does not retry a reused cached WebSocket after an API error event", async () => {
@@ -1183,10 +1250,12 @@ for (const started of [false, true]) {
       for (let i = 0; i < 4; i++) reasons.push((await request()).stopReason);
       assert.equal(frames, 4);
       if (failure === "disconnect") {
-        assert.deepEqual(reasons, started ? ["error", "error", "error", "error"] : ["error", "error", "error", "stop"]);
-        assert.equal(fallback.requests, started ? 0 : 1, "never replay a started response");
+        assert.deepEqual(reasons, ["error", "stop", "stop", "stop"],
+          "the first logical request spends four transport attempts; later calls use SSE during cooldown");
+        assert.equal(fallback.requests, 3);
         assert.equal((await request()).stopReason, "stop");
-        assert.equal(frames, 4, "real disconnects exhaust transport budget");
+        assert.equal(frames, 4, "real disconnects exhaust transport budget without another WS probe");
+        assert.equal(fallback.requests, 4);
       } else {
         assert.deepEqual(reasons, ["error", "error", "error", "error"]);
         assert.equal(fallback.requests, 0, "API/protocol failures never open transport cooldown");
@@ -1243,22 +1312,22 @@ for (const envelope of ["nested", "top-level", "response.failed"] as const) {
             .map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
           { headers: { "content-type": "text/event-stream" } });
         } }).result();
-    for (let i = 0; i < 3; i++) {
-      assert.equal((await request()).stopReason, "error");
+    for (let i = 0; i < 4; i++) {
+      assert.equal((await request()).stopReason, "error", "explicit connection limits never regenerate beyond the one special retry");
       assert.equal(frames, (i + 1) * 2);
       assert.equal(sse, 0);
     }
     assert.equal((await request()).stopReason, "stop");
-    assert.equal(frames, 8, "one fresh retry per default-durable request at maxRetries:0");
+    assert.equal(frames, 8, "one fresh retry per logical request at maxRetries:0");
     assert.equal(upstream.connections, 8);
-    assert.equal(sse, 1, "fourth repeated limit selects SSE");
+    assert.equal(sse, 1, "the fourth accounted failure cools WS for the next logical request");
     assert.equal((await request()).stopReason, "stop");
     assert.equal(frames, 8, "following request stays SSE during cooldown");
     assert.equal(sse, 2);
   });
 }
 
-test("connection limits keep one fresh retry across provider retries", async () => {
+test("connection limit special retry stays once per logical request regardless of maxRetries", async () => {
   let frames = 0;
   let sse = 0;
   const upstream = await server((_body, _connection, socket) => {
@@ -1277,11 +1346,11 @@ test("connection limits keep one fresh retry across provider retries", async () 
         { headers: { "content-type": "text/event-stream" } });
       } }).result();
   assert.equal((await request()).stopReason, "error");
-  assert.equal(frames, 4, "two initial frames, then one frame per provider retry");
-  assert.equal(sse, 0, "three accounted failures do not select SSE");
-  assert.equal((await request()).stopReason, "stop");
-  assert.equal(frames, 6, "next logical request has its own single fresh retry");
-  assert.equal(sse, 1, "fourth accounted failure selects SSE");
+  assert.equal(frames, 2, "initial frame plus exactly one special fresh retry");
+  assert.equal(sse, 0);
+  assert.equal((await request()).stopReason, "error");
+  assert.equal(frames, 4, "maxRetries does not regenerate an explicit API failure");
+  assert.equal(sse, 0);
 });
 
 test("connection limit after consumed durable reference repair stays terminal", async () => {
@@ -1390,7 +1459,7 @@ test("connection limit does not replay durable caller-rooted continuation", asyn
   assert.equal(sse, 0);
 });
 
-test("auto never retries or falls back after the first response event", async () => {
+test("auto allows bounded fresh creates after response.created because it is not output", async () => {
   let websocketRequests = 0;
   let sseFallbacks = 0;
   const upstream = await server((_body, _connection, socket) => {
@@ -1430,8 +1499,8 @@ test("auto never retries or falls back after the first response event", async ()
   ).result();
 
   assert.equal(output.stopReason, "error");
-  assert.equal(upstream.connections, 1);
-  assert.equal(websocketRequests, 2);
+  assert.equal(upstream.connections, 4);
+  assert.equal(websocketRequests, 5, "successful first turn plus four no-output transport attempts");
   assert.equal(sseFallbacks, 0);
 });
 
@@ -1532,7 +1601,7 @@ test("model request errors redact an echoed API key", async () => {
   }
 });
 
-test("auto allows three WS retries, steps 2/3/4/5/5 minutes and resets after WS success", async (context) => {
+test("auto spends transient recovery budget before SSE cooldown and post-cooldown probe resets", async (context) => {
   context.mock.timers.enable({ apis: ["Date"], now: 0 });
   const fallback = await sseServer("fallback ok");
   const wss = new WebSocketServer({ noServer: true });
@@ -1550,10 +1619,7 @@ test("auto allows three WS retries, steps 2/3/4/5/5 minutes and resets after WS 
   });
   wss.on("connection", (socket) => {
     connections++;
-    socket.on("message", () => {
-      if (!websocketAvailable) socket.terminate();
-      else completed(socket, `resp_recovered_${connections}`, "websocket recovered");
-    });
+    socket.on("message", () => completed(socket, "resp_recovered", "websocket recovered"));
   });
 
   const provider = createOpenAIApiProvider();
@@ -1562,8 +1628,6 @@ test("auto allows three WS retries, steps 2/3/4/5/5 minutes and resets after WS 
     transport: "auto" as const,
     sessionId: "auto-recovery",
     maxRetries: 0,
-    // Transport-only fixture: default checkpoint mode "always" would fence the
-    // post-send replay this test exercises, so durable checkpoints opt out.
     responseCheckpointExclude: ["*"],
     websocketConnectTimeoutMs: 1_000,
   };
@@ -1573,132 +1637,98 @@ test("auto allows three WS retries, steps 2/3/4/5/5 minutes and resets after WS 
     options,
   ).result();
 
-  for (let i = 0; i < 3; i++) {
-    assert.equal((await request("initial WS failure")).stopReason, "error");
-    assert.equal(upgradeAttempts, i + 1);
-    assert.equal(fallback.requests, 0, "native retry budget precedes SSE cooldown");
-  }
-  const first = await request("exhaust retries");
-  assert.equal(first.stopReason, "stop", first.errorMessage);
+  assert.equal((await request("initial WS failure")).stopReason, "error");
+  assert.equal(upgradeAttempts, 4, "initial attempt plus three recovery attempts in one logical request");
+  assert.equal(fallback.requests, 0);
+  assert.equal((await request("cooldown")).stopReason, "stop");
   assert.equal(fallback.requests, 1);
-  assert.equal(upgradeAttempts, 4);
-  for (const minutes of [2, 3, 4, 5, 5]) {
-    const before = upgradeAttempts;
-    context.mock.timers.tick(minutes * 60_000 - 1);
-    await request("during cooldown");
-    assert.equal(upgradeAttempts, before, `suppressed before ${minutes}-minute deadline`);
-    context.mock.timers.tick(1);
-    await request("failed recovery");
-    assert.equal(upgradeAttempts, before + 1, `one recovery at ${minutes}-minute deadline`);
-  }
-  assert.equal(fallback.requests, 11);
+  assert.equal(upgradeAttempts, 4, "cooldown selects SSE without another WS probe");
+
   websocketAvailable = true;
-  context.mock.timers.tick(300_000);
+  context.mock.timers.tick(120_000);
   const recovered = await request("recover");
   assert.equal(recovered.stopReason, "stop", recovered.errorMessage ?? "WebSocket recovery failed");
   assert.equal(recovered.content[0]?.text, "websocket recovered");
-  assert.equal(upgradeAttempts, 10);
+  assert.equal(upgradeAttempts, 5);
   assert.equal(connections, 1);
   assert.equal(getActualResponsesTransport(fallback.baseUrl, options.sessionId), "websocket-cached");
 
   const continued = await request("continue");
   assert.equal(continued.stopReason, "stop", continued.errorMessage ?? "Cached WebSocket continuation failed");
-  assert.equal(upgradeAttempts, 10);
+  assert.equal(upgradeAttempts, 5);
   assert.equal(connections, 1);
-
-  websocketAvailable = false;
-  for (let i = 0; i < 3; i++) assert.equal((await request("failure after reset")).stopReason, "error");
-  assert.equal(fallback.requests, 11);
-  assert.equal((await request("exhaust reset budget")).stopReason, "stop");
-  assert.equal(fallback.requests, 12);
-  const beforeRecovery = upgradeAttempts;
-  websocketAvailable = true;
-  context.mock.timers.tick(119_999);
-  await request("reset cooldown");
-  assert.equal(upgradeAttempts, beforeRecovery);
-  context.mock.timers.tick(1);
-  const recoveredAgain = await request("recover after reset two-minute cooldown");
-  assert.equal(recoveredAgain.stopReason, "stop", recoveredAgain.errorMessage);
-  assert.equal(fallback.requests, 13);
-  assert.equal(upgradeAttempts, beforeRecovery + 1);
-  assert.equal(connections, 2);
-  assert.equal(getActualResponsesTransport(fallback.baseUrl, options.sessionId), "websocket-cached");
 });
 
-for (const failures of [1, 4]) {
-  test(`auto runs one recovery probe after ${failures} failure(s) while concurrent requests stay on SSE`, async (context) => {
-    context.mock.timers.enable({ apis: ["Date"], now: 0 });
-    const fallback = await sseServer("fallback ok");
-    const wss = new WebSocketServer({ noServer: true });
-    servers.push(wss);
-    let websocketAvailable = false;
-    let upgradeAttempts = 0;
-    let markProbeStarted = () => {};
-    let releaseProbe = () => {};
-    const probeStarted = new Promise<void>((resolve) => { markProbeStarted = resolve; });
-    const probeReleased = new Promise<void>((resolve) => { releaseProbe = resolve; });
-    fallback.server.on("upgrade", (request, socket, head) => {
-      upgradeAttempts++;
-      if (!websocketAvailable) {
-        socket.destroy();
-        return;
-      }
-      wss.handleUpgrade(request, socket, head, (client) => wss.emit("connection", client, request));
-    });
-    wss.on("connection", (socket) => {
-      socket.on("message", async () => {
-        socket.send(JSON.stringify({ type: "response.created", response: { id: "resp_recovered" } }));
-        await probeReleased;
-        for (const event of responseEvents("resp_recovered", "websocket recovered").slice(1)) socket.send(JSON.stringify(event));
-      });
-    });
-
-    const provider = createOpenAIApiProvider();
-    const options = {
-      apiKey: "bridge-key",
-      transport: "auto" as const,
-      sessionId: "auto-concurrent-recovery",
-      maxRetries: 0,
-      websocketConnectTimeoutMs: 1_000,
-      onResponse: () => { if (websocketAvailable) markProbeStarted(); },
-    };
-    const request = (text: string) => provider.streamSimple(
-      model(fallback.baseUrl),
-      { messages: [{ role: "user" as const, content: text, timestamp: 1 }] },
-      options,
-    ).result();
-
-    for (let i = 0; i < failures; i++) await request("failure");
-    if (failures === 4) context.mock.timers.tick(120_000);
-    websocketAvailable = true;
-
-    const recovery = request("recover");
-    await probeStarted;
-    const concurrent = await request("concurrent");
-    assert.equal(concurrent.stopReason, "stop", concurrent.errorMessage ?? "Concurrent SSE fallback failed");
-    assert.equal(fallback.requests, failures === 4 ? 2 : 1);
-    assert.equal(upgradeAttempts, failures + 1);
-    assert.equal(getActualResponsesTransport(fallback.baseUrl, options.sessionId), "sse");
-
-    releaseProbe();
-    const recovered = await recovery;
-    assert.equal(recovered.stopReason, "stop", recovered.errorMessage ?? "WebSocket recovery failed");
-    assert.equal(recovered.content[0]?.type, "text");
-    assert.equal(recovered.content[0]?.text, "websocket recovered");
-    assert.equal(upgradeAttempts, failures + 1);
-    // The concurrent SSE request was the last transport started.
-    assert.equal(getActualResponsesTransport(fallback.baseUrl, options.sessionId), "sse");
+test("auto runs one recovery probe while concurrent requests stay on SSE", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: 0 });
+  const fallback = await sseServer("fallback ok");
+  const wss = new WebSocketServer({ noServer: true });
+  servers.push(wss);
+  let websocketAvailable = false;
+  let upgradeAttempts = 0;
+  let markProbeStarted = () => {};
+  let releaseProbe = () => {};
+  const probeStarted = new Promise<void>((resolve) => { markProbeStarted = resolve; });
+  const probeReleased = new Promise<void>((resolve) => { releaseProbe = resolve; });
+  fallback.server.on("upgrade", (request, socket, head) => {
+    upgradeAttempts++;
+    if (!websocketAvailable) {
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(request, socket, head, (client) => wss.emit("connection", client, request));
   });
-}
+  wss.on("connection", (socket) => {
+    socket.on("message", async () => {
+      socket.send(JSON.stringify({ type: "response.created", response: { id: "resp_recovered" } }));
+      await probeReleased;
+      for (const event of responseEvents("resp_recovered", "websocket recovered").slice(1)) socket.send(JSON.stringify(event));
+    });
+  });
+
+  const provider = createOpenAIApiProvider();
+  const options = {
+    apiKey: "bridge-key",
+    transport: "auto" as const,
+    sessionId: "auto-concurrent-recovery",
+    maxRetries: 0,
+    websocketConnectTimeoutMs: 1_000,
+    onResponse: () => { if (websocketAvailable) markProbeStarted(); },
+  };
+  const request = (text: string) => provider.streamSimple(
+    model(fallback.baseUrl),
+    { messages: [{ role: "user" as const, content: text, timestamp: 1 }] },
+    options,
+  ).result();
+
+  assert.equal((await request("failure")).stopReason, "error");
+  assert.equal(upgradeAttempts, 4, "one logical failure spends the transient recovery budget");
+  context.mock.timers.tick(120_000);
+  websocketAvailable = true;
+
+  const recovery = request("recover");
+  await probeStarted;
+  const concurrent = await request("concurrent");
+  assert.equal(concurrent.stopReason, "stop", concurrent.errorMessage ?? "Concurrent SSE fallback failed");
+  assert.equal(fallback.requests, 1);
+  assert.equal(upgradeAttempts, 5);
+  assert.equal(getActualResponsesTransport(fallback.baseUrl, options.sessionId), "sse");
+
+  releaseProbe();
+  const recovered = await recovery;
+  assert.equal(recovered.stopReason, "stop", recovered.errorMessage ?? "WebSocket recovery failed");
+  assert.equal(recovered.content[0]?.text, "websocket recovered");
+  assert.equal(upgradeAttempts, 5);
+  assert.equal(getActualResponsesTransport(fallback.baseUrl, options.sessionId), "sse");
+});
 
 for (const outcome of ["error", "aborted"] as const) {
-  test(`auto recovery ${outcome} after streaming starts preserves failure history without replay`, async (context) => {
+  test(`auto recovery ${outcome} after output state preserves failure history without fresh replay`, async (context) => {
     context.mock.timers.enable({ apis: ["Date"], now: 0 });
     const fallback = await sseServer("fallback ok");
     const wss = new WebSocketServer({ noServer: true });
     servers.push(wss);
     let upgradeAttempts = 0;
-    let interrupt: (() => void) | undefined;
     fallback.server.on("upgrade", (request, socket, head) => {
       upgradeAttempts++;
       if (upgradeAttempts <= 4) socket.destroy();
@@ -1708,8 +1738,12 @@ for (const outcome of ["error", "aborted"] as const) {
     wss.on("connection", (socket) => {
       socket.on("message", () => {
         if (upgradeAttempts === 5) {
-          interrupt = () => outcome === "aborted" ? controller.abort() : socket.terminate();
-          socket.send(JSON.stringify({ type: "response.created", response: { id: "resp_partial" } }));
+          const partial = responseEvents("resp_partial", "partial").slice(0, 3);
+          for (const event of partial.slice(0, -1)) socket.send(JSON.stringify(event));
+          socket.send(JSON.stringify(partial.at(-1)), () => {
+            if (outcome === "aborted") controller.abort();
+            else socket.terminate();
+          });
         } else completed(socket, "resp_recovered", "websocket recovered");
       });
     });
@@ -1721,30 +1755,61 @@ for (const outcome of ["error", "aborted"] as const) {
       maxRetries: 0,
       websocketConnectTimeoutMs: 1_000,
     };
-    // Exercise the full stream entry point too, not only streamSimple.
     const request = (recover = false) => provider.stream(
       model(fallback.baseUrl),
       { messages: [{ role: "user", content: "ping", timestamp: 1 }] },
-      { ...options, ...(recover ? { signal: controller.signal, onResponse: () => interrupt?.() } : {}) },
+      { ...options, ...(recover ? { signal: controller.signal } : {}) },
     ).result();
-    for (let i = 0; i < 4; i++) await request();
+    assert.equal((await request()).stopReason, "error");
+    assert.equal(upgradeAttempts, 4, "one logical failure spends the transient recovery budget");
     context.mock.timers.tick(120_000);
     const interrupted = await request(true);
     assert.equal(interrupted.stopReason, outcome, interrupted.errorMessage);
     assert.equal(upgradeAttempts, 5);
-    assert.equal(fallback.requests, 1, "never replay after the first event");
+    assert.equal(fallback.requests, 0, "output state never permits a fresh HTTP replay");
     if (outcome === "error") {
-      await request();
+      assert.equal((await request()).stopReason, "stop");
       assert.equal(upgradeAttempts, 5, "partial response must not reset the failure sequence");
-      assert.equal(fallback.requests, 2);
+      assert.equal(fallback.requests, 1);
       context.mock.timers.tick(180_000);
     }
     const recovered = await request();
     assert.equal(recovered.stopReason, "stop", recovered.errorMessage);
     assert.equal(recovered.content[0]?.text, "websocket recovered");
-    assert.equal(upgradeAttempts, 6, "aborted probe must release its slot without adding a cooldown");
+    assert.equal(upgradeAttempts, 6, "aborted probe releases its slot without adding a cooldown");
   });
 }
+
+test("auto network recovery preserves a confirmed anchor when a reused socket dies before dispatch", async (t) => {
+  const requests: Record<string, unknown>[] = [];
+  const upstream = await server((body, _connection, socket) => {
+    requests.push(body);
+    for (const event of responseEvents(`resp_${requests.length}`, "ok")) {
+      if (event.type === "response.completed") (event.response as any).store = true;
+      socket.send(JSON.stringify(event));
+    }
+  });
+  const provider = createOpenAIApiProvider();
+  const options = { apiKey: "bridge-key", sessionId: "lost-before-send", transport: "auto" as const, maxRetries: 0 };
+  const one = { role: "user" as const, content: "one", timestamp: 1 };
+  const first = await provider.streamSimple(model(upstream.baseUrl), { messages: [one] }, options).result();
+  const { responseCheckpoint: _, ...previous } = first as typeof first & { responseCheckpoint?: unknown };
+  const send = ResponsesWS.prototype.send;
+  t.mock.method(ResponsesWS.prototype, "send", function (this: ResponsesWS, event: Parameters<typeof send>[0]) {
+    assert.equal(this.socket.readyState, 1);
+    this.socket.platformSocket.terminate();
+    return send.call(this, event);
+  }, { times: 1 });
+  const ask = () => provider.streamSimple(model(upstream.baseUrl), {
+    messages: [one, previous, { role: "user", content: "two", timestamp: 2 }],
+  }, options).result();
+  const recovered = await ask();
+  assert.equal(recovered.stopReason, "stop", recovered.errorMessage);
+  assert.equal(upstream.connections, 2);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].previous_response_id, first.responseId);
+  assert.equal((requests[1].input as unknown[]).length, 1);
+});
 
 test("real provider reconnect uses confirmed memory anchor without persisted checkpoint metadata", async () => {
   const requests: Array<{ body: Record<string, unknown>; connection: number }> = [];
@@ -1809,14 +1874,15 @@ test("late WS success resets progression but only transport owner clears active 
   const ask = () => provider.streamSimple(model(fallback.baseUrl),
     { messages: [{ role: "user", content: "one", timestamp: 1 }] }, options).result();
   const old = ask(); await oldSeen;
-  for (let i = 0; i < 3; i++) assert.equal((await ask()).stopReason, "error");
-  assert.equal((await ask()).stopReason, "stop");
+  assert.equal((await ask()).stopReason, "error");
+  assert.equal(upgrades, 5, "one logical transport failure spends the four-attempt recovery budget");
   context.mock.timers.tick(120_000);
   const probe = ask(); await probeSeen;
   for (const event of responseEvents("resp_old", "ok").slice(1)) oldSocket.send(JSON.stringify(event));
   assert.equal((await old).stopReason, "stop");
   await ask();
   assert.equal(upgrades, 6, "non-owner success must not clear in-flight transport recovery");
+  for (const event of responseEvents("resp_probe", "ok").slice(1, 3)) probeSocket.send(JSON.stringify(event));
   probeSocket.terminate();
   assert.equal((await probe).stopReason, "error");
   context.mock.timers.tick(119_999);
@@ -1824,5 +1890,5 @@ test("late WS success resets progression but only transport owner clears active 
   context.mock.timers.tick(1);
   assert.equal((await ask()).stopReason, "stop");
   assert.equal(upgrades, 7);
-  assert.equal(fallback.requests, 3, "started probe was never replayed over HTTP");
+  assert.equal(fallback.requests, 2, "started probe was never replayed over HTTP");
 });
