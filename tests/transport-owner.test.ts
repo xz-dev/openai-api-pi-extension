@@ -102,9 +102,9 @@ for (const method of ["stream", "streamSimple"] as const) {
       assert.deepEqual(waiting, notifications.map(([label]) => label), "waiting identifies each actual upload before the response");
       // Stock has no observer for explicit SSE; preserve that host behavior.
       if (!usesSse || responses.getOpenAIResponsesWebSocketDebugStats) {
-        const suffix = wsCompression ? " DEFLATE" : "";
-        assert.deepEqual(notifications, [[usesSse ? "SSE Zstd" : `WS/full${suffix}`, model.id],
-          [usesSse ? "SSE Zstd" : `${cached ? "WS/continuation" : "WS/full"}${suffix}`, model.id]]);
+        const suffix = wsCompression ? " ⇄DEFLATE" : "";
+        assert.deepEqual(notifications, [[usesSse ? "SSE ↑Zstd" : `WS/full${suffix}`, model.id],
+          [usesSse ? "SSE ↑Zstd" : `${cached ? "WS/continuation" : "WS/full"}${suffix}`, model.id]]);
       }
     });
   }
@@ -200,12 +200,12 @@ test("auto reports actual SSE fallback; rejected observer cannot replay inferenc
       } }).result();
   const output = await ask();
   assert.equal(output.stopReason, "stop", output.errorMessage);
-  assert.deepEqual(labels, ["SSE Zstd"]);
+  assert.deepEqual(labels, ["SSE ↑Zstd"]);
   assert.equal(upgrades, 1, "426 rejects the upgrade before any create");
   assert.equal(phases.filter((value) => value === "WS/full: connecting").length, 1);
-  assert.deepEqual(phases.filter((value) => value.endsWith(": waiting")), ["SSE Zstd: waiting"],
+  assert.deepEqual(phases.filter((value) => value.endsWith(": waiting")), ["SSE ↑Zstd: waiting"],
     "failed handshakes never report a submitted WS request");
-  assert.equal(phases.at(-1), "SSE Zstd: response");
+  assert.equal(phases.at(-1), "SSE ↑Zstd: response");
   assert.equal(generations, 1);
   assert.equal(getActualResponsesTransport(model.baseUrl, "fallback-observer"), "sse");
 });

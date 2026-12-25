@@ -28,9 +28,9 @@ jobs:
         run: |
           node <<'JS'
           const assert = require('node:assert/strict');
-          const pin = require('./package.json').dependencies['@xz-dev/ai-transport'];
+          const pin = require('./package.json').dependencies['pi-extension-utils'];
           assert.match(pin, /^git\+https:\/\/github\.com\/xz-dev\/pi-extension-utils\.git#[0-9a-f]{40}$/);
-          const entry = require('./package-lock.json').packages['node_modules/@xz-dev/ai-transport'];
+          const entry = require('./package-lock.json').packages['node_modules/pi-extension-utils'];
           assert.equal(entry.resolved, pin);
           assert.ok(!entry.link);
           JS
@@ -74,7 +74,7 @@ jobs:
         id: transport
         shell: bash
         run: |
-          node -e 'const pin = require("./package.json").dependencies["@xz-dev/ai-transport"]; const sha = pin.split("#")[1]; if (!/^[0-9a-f]{40}$/.test(sha)) process.exit(1); console.log(`sha=${sha}`)' >> "$GITHUB_OUTPUT"
+          node -e 'const pin = require("./package.json").dependencies["pi-extension-utils"]; const sha = pin.split("#")[1]; if (!/^[0-9a-f]{40}$/.test(sha)) process.exit(1); console.log(`sha=${sha}`)' >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: xz-dev/pi-extension-utils
@@ -86,9 +86,10 @@ jobs:
         shell: bash
         run: |
           npm ci
-          rm -r dist
-          npm run build
+          rm -r dist/transport
+          echo '{"extends":"./tsconfig.build.json","include":["src/transport"]}' > tsconfig.transport.json
+          npx tsc -p tsconfig.transport.json
           git diff --exit-code -- dist
           test -z "$(git ls-files --others --exclude-standard -- dist)"
-          npm test
+          npx vitest run test/transport
       - run: node --test --test-name-pattern "scoped HTTP proxy|honors scoped proxy" tests/request-compression.test.ts

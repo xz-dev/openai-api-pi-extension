@@ -8,9 +8,10 @@ npm run check   # node --check plus the full node:test suite
 ```
 
 Use stock Pi dependencies and native Node.js 22.19 or newer; no preload is
-needed. The `ai-transport` branch of `xz-dev/pi-extension-utils` owns the
-transport sources, runtime and type declarations. Pin the full reviewed commit
-in `package.json` and regenerate the lockfile. CI rebuilds and tests that commit.
+needed. The `main` branch of `xz-dev/pi-extension-utils` owns the transport
+sources, runtime and type declarations under `src/transport` and
+`dist/transport`. Pin the full reviewed commit in `package.json` and regenerate
+the lockfile. CI rebuilds and tests that commit.
 
 On pull requests (including Dependabot updates) and weekly, CI compares both
 plugin stream entry points with the matching native Responses SDK on the locked

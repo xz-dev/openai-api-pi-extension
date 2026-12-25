@@ -27,7 +27,7 @@ import {
   type RefreshModelsContext,
 } from "@earendil-works/pi-ai";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/compat";
-import { createEnvironmentProxyFetch } from "@xz-dev/ai-transport";
+import { createEnvironmentProxyFetch } from "pi-extension-utils/transport";
 import { adoptResponseAncestry, checkpointCandidate, checkpointsEnabled, encodeCheckpointOutput, responseAncestry, type CheckpointOptions,
   type ResponseAncestryState } from "./src/checkpoint-adapter.ts";
 import { compileCatalogInWorker } from "./src/metadata-compile.ts";

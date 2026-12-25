@@ -7,23 +7,32 @@ fewer tokens or guaranteed latency savings.
 
 ## Compression implementation
 
-On stock Pi, the bridge uses `@xz-dev/ai-transport`: the shared HTTP and
-WebSocket policy, including encoding labels. Git and packed installs use the same
-public HTTPS Git commit from `xz-dev/pi-extension-utils`. The commit includes
-built JavaScript and declarations; no GitHub Packages login is needed.
+On stock Pi, the bridge uses `pi-extension-utils/transport`: the shared HTTP
+and WebSocket policy, including encoding labels. Git and packed installs use
+the same public HTTPS Git commit from `xz-dev/pi-extension-utils`. The commit
+includes built JavaScript and declarations; no GitHub Packages login is needed.
+`pi-extension-utils` is the package name; `pi-extension-utils/transport` and
+`pi-extension-utils/transport/progress` are import subpaths. The package's
+postinstall skips private runtime setup when `private-inquiry-subagents-runtime`
+is absent. In a shared installation it also checks ancestor directories and
+patches a verified copy of that alias; a symlink or source mismatch fails setup.
 
-If `@earendil-works/pi-ai` exports all five compatible helpers, the bridge
+If `@earendil-works/pi-ai` exports all six compatible helpers, the bridge
 uses the host's entire group instead:
 
 - `createRequestCompressionFetch`
 - `getWebSocketCompressionPolicy`
 - `getRequestCompressionEncoding`
 - `getWebSocketCompressionEncoding`
+- `directionalTransportLabel`
 - `transportLabel`
 
-A partial host export set falls back to the shared package as a group. The
-choice is made before sending, not by host version or in response to a failure.
-The encoder and label readers always share one implementation's state.
+`directionalTransportLabel` is the capability marker for the current shared
+transport policy. Older host helper sets can share probe state but use older
+compression levels, so they are not selected. A partial or older host export
+set falls back to the pinned shared package as a group. The choice is made
+before sending, not by host version or in response to a failure. The encoder
+and label readers always share one implementation's state.
 
 ## How it fits the transport bridge
 
@@ -36,7 +45,11 @@ The encoder and label readers always share one implementation's state.
 Pi's Responses adapter still serializes the request and parses the response.
 The bridge receives plain JSON, parses it, and selects a transport. Only the
 final HTTP sender compresses the body. Encoding before the bridge would break
-its JSON parser. The final sender applies [environment proxy routing](transports.md#environment-proxies)
+its JSON parser. Upload compression uses Zstd level 3, gzip/DEFLATE level 3,
+and Brotli quality 1; negotiated WebSocket `permessage-deflate` uses zlib
+level 3 with client no-context-takeover. These interactive-latency choices come
+from the loopback measurements in [stream compression latency](records/stream-compression-latency.md).
+The final sender applies [environment proxy routing](transports.md#environment-proxies)
 without changing compression or WebSocket negotiation.
 
 The extension keeps no second downgrade cache. A refusal remembered by the
@@ -54,7 +67,9 @@ as WebSocket application frames.
 On Node's built-in fetch path, the extension advertises gzip, DEFLATE and
 Brotli for SSE downloads, including plain HTTP gateway URLs. It also offers
 Zstd when the bundled Undici version is at least 7.11 and Node has a Zstd
-decoder. Node 22's zlib can handle Zstd but its bundled fetch cannot.
+decoder. Node 22's zlib can handle Zstd but its bundled fetch cannot. The
+advertisement uses explicit q-values: Zstd first when decodable, then gzip,
+DEFLATE, and a low-priority Brotli compatibility fallback.
 
 The gateway chooses a response encoding and may send an uncompressed stream.
 The extension preserves explicit `Accept-Encoding` headers and leaves negotiation
@@ -64,12 +79,14 @@ meaning of the Working label.
 
 ## See the active algorithm
 
-The default Working label appends one space and the algorithm: `SSE Zstd`,
-`SSE gzip`, `SSE DEFLATE`, `SSE Brotli`, or `WS/continuation DEFLATE`.
-HTTP uses the final upload encoding after any refusal fallback. WebSockets
-show `DEFLATE` only after `permessage-deflate` negotiation, including pooled
-connections. Uncompressed or unobservable compression adds nothing.
-These labels describe the endpoint connection, not a proxy's upstream hop.
+The default Working label keeps compression evidence directional. `SSE ↑Zstd`
+means the final HTTP request upload used Zstd after any refusal fallback;
+`SSE ↓gzip` means the response carried `Content-Encoding: gzip`; both can
+appear together. `WS/continuation ⇄DEFLATE` means the WebSocket handshake
+negotiated bidirectional `permessage-deflate`, including pooled connections.
+Uncompressed or unobservable compression adds nothing. These labels describe
+the endpoint connection, not a proxy's upstream hop. Upload evidence does not
+prove that the SSE response itself was compressed.
 
 ## Recovery and storage stay separate
 

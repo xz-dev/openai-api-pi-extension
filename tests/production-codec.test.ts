@@ -13,7 +13,7 @@ import { encodeCheckpointOutput } from "../src/checkpoint-adapter.ts";
 import { readJsonBody } from "./fixtures/wire-decode.ts";
 
 const project = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const packages = new Set(["@isaacs/nonrecursive-glob-match", "@xz-dev/ai-transport", "balanced-match", "brace-expansion", "minimatch", "openai", "semver", "ws", "yaml"]);
+const packages = new Set(["@isaacs/nonrecursive-glob-match", "pi-extension-utils", "balanced-match", "brace-expansion", "minimatch", "openai", "semver", "ws", "yaml"]);
 const { packages: locked } = JSON.parse(await readFile(join(project, "package-lock.json"), "utf8"));
 const visited = new Set<string>();
 // Preserve the lockfile's hoisting while copying only runtime modules into the plugin.
@@ -30,7 +30,7 @@ function includeTransportDependencies(path: string) {
     includeTransportDependencies(dependency);
   }
 }
-includeTransportDependencies("node_modules/@xz-dev/ai-transport");
+includeTransportDependencies("node_modules/pi-extension-utils");
 const input = (text: string) => ({ role: "user", content: [{ type: "input_text", text }] });
 const user = (text: string) => ({ role: "user" as const, content: text, timestamp: 1 });
 const textItem = (id: string) => ({ type: "message", id: `msg_${id}`, role: "assistant", status: "completed",

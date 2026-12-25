@@ -11,13 +11,18 @@ const mode = process.argv[2];
 assert.ok(["transport", "sdk", "host", "stock", "old", "new", "legacy", "split"].includes(mode));
 const plugin = ["stock", "old", "new", "legacy", "split"].includes(mode);
 const packages = JSON.parse(await readFile("package-lock.json", "utf8")).packages;
-const pins = ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent", "@xz-dev/ai-transport", "openai-api-pi-extension"];
+const historical = ["legacy", "sdk", "host"].includes(mode) && !packages["node_modules/pi-extension-utils"];
+const pins = ["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent", historical ? "@xz-dev/ai-transport" : "pi-extension-utils", "openai-api-pi-extension"];
 for (const name of pins) {
   const matches = Object.keys(packages).filter((key) => key.endsWith(`/node_modules/${name}`) || key === `node_modules/${name}`);
   const installed = name === pins[0] ? mode !== "transport" : name === pins[1] ? plugin || mode === "host" : name === pins[2] || plugin;
-  if (mode === "split" && name === "@xz-dev/ai-transport") {
-    // A released fork and a newer plugin can pin distinct transports. The loaded
-    // plugin must still share the host's refusal cache and never double-encode.
+  if (mode === "stock" && name === pins[0]) {
+    assert.ok(matches.includes(`node_modules/${name}`));
+    for (const key of matches) assert.equal(packages[key].version, packages[`node_modules/${name}`].version);
+  } else if (mode === "split" && name === "pi-extension-utils" && !packages["node_modules/@xz-dev/ai-transport"]) {
+    // A released fork and a newer plugin can pin distinct transports. The
+    // plugin's capability gate must not silently select an older host policy;
+    // separate probe caches are acceptable, double encoding is not.
     assert.deepEqual(matches.sort(), [`node_modules/${name}`, `node_modules/openai-api-pi-extension/node_modules/${name}`]);
     assert.notEqual(packages[matches[0]].resolved, packages[matches[1]].resolved);
   } else {
@@ -30,7 +35,11 @@ console.log(mode, process.version, JSON.stringify(Object.fromEntries(pins.flatMa
 }))));
 
 const keys = ["createRequestCompressionFetch", "getRequestCompressionEncoding", "getWebSocketCompressionPolicy", "getWebSocketCompressionEncoding", "transportLabel"];
-const shared = await import("@xz-dev/ai-transport");
+const nested = "node_modules/openai-api-pi-extension/node_modules/pi-extension-utils";
+const shared = historical ? await import("@xz-dev/ai-transport") : packages[nested]
+  ? await import(`./${nested}/${JSON.parse(await readFile(`${nested}/package.json`, "utf8")).exports["./transport"].import}`)
+  : await import("pi-extension-utils/transport");
+if (!historical) assert.equal(typeof shared.directionalTransportLabel, "function");
 const ai = mode === "transport" ? undefined : await import("@earendil-works/pi-ai");
 const compat = ai && await import("@earendil-works/pi-ai/compat");
 for (const key of keys) {
@@ -39,10 +48,16 @@ for (const key of keys) {
   else if (ai) {
     assert.equal(typeof ai[key], "function", key);
     assert.equal(compat[key], ai[key], key);
-    if (mode !== "old") assert.equal(ai[key], shared[key], key);
+    if (historical || (mode === "new" && !packages["node_modules/@xz-dev/ai-transport"])) {
+      assert.equal(ai[key], shared[key], key);
+    }
   }
 }
-const policy = !ai || mode === "stock" ? shared : ai;
+const hostCapable = !!ai && mode !== "stock" && keys.every((key) => typeof ai[key] === "function")
+  && typeof ai.directionalTransportLabel === "function";
+const policy = hostCapable || mode === "legacy" ? ai : shared;
+const up = mode === "legacy" ? "" : "↑";
+const frames = mode === "legacy" ? "" : "⇄";
 const wire = [];
 const text = "Packed compression loopback with exact text café 雪. ".repeat(160).trimEnd();
 const message = { type: "message", id: "msg_matrix", role: "assistant", status: "completed", content: [{ type: "output_text", text: "matrix-ok", annotations: [] }] };
@@ -135,12 +150,12 @@ try {
     assert.deepEqual(loaded.errors, []);
     const [{ provider }] = loaded.runtime.pendingNativeProviderRegistrations;
     assert.equal(provider.id, model.provider);
-    await send("loaded plugin HTTP first success", provider.streamSimple, "first", ["zstd"], ["SSE Zstd"]);
-    await send("loaded plugin HTTP 415", provider.streamSimple, "reject", ["zstd", "gzip"], ["SSE gzip"]);
-    await send("loaded plugin HTTP same scope", provider.streamSimple, "reject", ["gzip"], ["SSE gzip"]);
+    await send("loaded plugin HTTP first success", provider.streamSimple, "first", ["zstd"], [`SSE ${up}Zstd`]);
+    await send("loaded plugin HTTP 415", provider.streamSimple, "reject", ["zstd", "gzip"], [`SSE ${up}gzip`]);
+    await send("loaded plugin HTTP same scope", provider.streamSimple, "reject", ["gzip"], [`SSE ${up}gzip`]);
     await probe("selected helper same scope", "reject", "gzip", []);
     await probe("selected helper different credential", "other", "zstd", ["zstd"]);
-    await send("loaded plugin WS first success", provider.streamSimple, "ws", ["permessage-deflate"], ["WS/full DEFLATE"], { transport: "websocket" });
+    await send("loaded plugin WS first success", provider.streamSimple, "ws", ["permessage-deflate"], [`WS/full ${frames}DEFLATE`], { transport: "websocket" });
   } else if (mode === "sdk") {
     await send("standalone SDK first success", compat.streamSimple, "first", ["zstd"], ["SSE try Zstd", "SSE Zstd"]);
     await send("standalone SDK 415", compat.streamSimple, "reject", ["zstd", "gzip"], ["SSE try Zstd", "SSE try gzip", "SSE gzip"]);

@@ -3,20 +3,22 @@ import { registerHooks } from "node:module";
 import { test } from "node:test";
 import { gunzipSync } from "node:zlib";
 import type { Model } from "@earendil-works/pi-ai";
-import * as shared from "@xz-dev/ai-transport";
+import * as shared from "pi-extension-utils/transport";
 
 const capabilities = {
   compressionFetch: "createRequestCompressionFetch",
   getRequestCompressionEncoding: "getRequestCompressionEncoding",
   getWebSocketCompressionEncoding: "getWebSocketCompressionEncoding",
   getWebSocketCompressionPolicy: "getWebSocketCompressionPolicy",
+  directionalTransportLabel: "directionalTransportLabel",
   transportLabel: "transportLabel",
 } as const;
 
-for (const kind of ["absent", "partial", "complete"] as const) {
+for (const kind of ["absent", "partial", "legacy", "complete"] as const) {
   test(`request compression selects one capability group: ${kind} host`, async () => {
     const names = Object.values(capabilities);
-    const source = (kind === "absent" ? [] : kind === "partial" ? names.slice(0, -1) : names)
+    const source = (kind === "absent" ? [] : kind === "partial" ? names.filter((name) => name !== "transportLabel")
+      : kind === "legacy" ? names.filter((name) => name !== "directionalTransportLabel") : names)
       .map((name) => name === "createRequestCompressionFetch"
         ? `export const ${name} = send => async (...args) => { await send(...args); throw new Error("host failed after send"); };`
         : `export const ${name} = () => {};`)
@@ -52,7 +54,7 @@ test("Responses SSE bridge uses the complete host encoder and its response label
   const source = `
     export * from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-ai"))};
     export { getWebSocketCompressionEncoding, getWebSocketCompressionPolicy }
-      from ${JSON.stringify(import.meta.resolve("@xz-dev/ai-transport"))};
+      from ${JSON.stringify(import.meta.resolve("pi-extension-utils/transport"))};
     import { gzipSync } from "node:zlib";
     const encodings = new WeakMap();
     export const createRequestCompressionFetch = send => async (input, init) => {
@@ -65,6 +67,7 @@ test("Responses SSE bridge uses the complete host encoder and its response label
     };
     export const getRequestCompressionEncoding = response => encodings.get(response);
     export const transportLabel = (transport, encoding) => encoding ? transport + " host/" + encoding : transport;
+    export const directionalTransportLabel = (transport, encodings) => encodings.upload ? transport + " ↑host/" + encodings.upload : transport;
   `;
   const url = `data:text/javascript,${encodeURIComponent(source)}`;
   const src = new URL("../src/", import.meta.url).href;
@@ -103,8 +106,8 @@ test("Responses SSE bridge uses the complete host encoder and its response label
     assert.equal(host.getRequestCompressionEncoding(reply), "gzip");
     assert.equal(host.getRequestCompressionEncoding(response), undefined, "the copied observer response is outside the host encoder's identity map");
     assert.equal(shared.getRequestCompressionEncoding(response), undefined);
-    assert.deepEqual(labels, ["SSE host/gzip"]);
-    assert.deepEqual(phases, ["-: request", "SSE host/gzip: waiting", "SSE host/gzip: waiting output"]);
+    assert.deepEqual(labels, ["SSE ↑host/gzip"]);
+    assert.deepEqual(phases, ["-: request", "SSE ↑host/gzip: waiting", "SSE ↑host/gzip: waiting output"]);
     assert.equal(uploads.length, 1);
     assert.equal(uploads[0].headers.get("content-encoding"), "gzip");
     assert.deepEqual(JSON.parse(gunzipSync(Buffer.from(await uploads[0].arrayBuffer())).toString()), payload);

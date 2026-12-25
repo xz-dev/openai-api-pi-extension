@@ -215,8 +215,9 @@ prints the API key.
 Lossless HTTP and WebSocket compression uses the shared transport package on
 stock Pi, or the host's complete set of compression helpers when available.
 Neither path changes model input or image quality. The default Working label
-shows the active algorithm, for example `SSE Zstd` or
-`WS/continuation DEFLATE`; uncompressed requests keep the original protocol label.
+keeps directions explicit, for example `SSE ↑Zstd` for upload compression,
+`SSE ↓gzip` for a compressed response, or `WS/continuation ⇄DEFLATE` for
+negotiated WebSocket frame compression; uncompressed requests keep the original protocol label.
 See [request compression](request-compression.md) for policy and limits.
 
 ## Response checkpoints

@@ -26,11 +26,12 @@
   "type": "module",
   "scripts": {
     "check": "node --check index.ts && npm run test",
-    "test": "node --test tests/*.test.ts"
+    "test": "node --test tests/*.test.ts",
+    "bench:compression": "node scripts/benchmark-stream-compression.mjs"
   },
   "dependencies": {
     "@opencode-ai/models": "*",
-    "@xz-dev/ai-transport": "git+https://github.com/xz-dev/pi-extension-utils.git#c5fbcc0290fc2a2e2b102708f4e92452f731f1e1",
+    "pi-extension-utils": "git+https://github.com/xz-dev/pi-extension-utils.git#40de7ec31f85597862a52185422892d6c25f8e4f",
     "minimatch": "11.0.1",
     "modelparams": "*",
     "openai": "6.40.0",

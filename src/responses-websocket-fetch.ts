@@ -15,10 +15,10 @@ import {
   type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import { permitsFullHistory, recordResponseAncestry, responseHeaders, type ResponseAncestryState } from "./checkpoint-adapter.ts";
-import { createRequestProgress, formatRequestPhase, type RequestPhaseObserver } from "@xz-dev/ai-transport/progress";
-import { createWebSocketProxyAgent, resolveEnvironmentProxy } from "@xz-dev/ai-transport";
+import { createRequestProgress, formatRequestPhase, type RequestPhaseObserver } from "pi-extension-utils/transport/progress";
+import { createWebSocketProxyAgent, resolveEnvironmentProxy } from "pi-extension-utils/transport";
 import { createResponsesHttpFetch, getRequestCompressionEncoding, getWebSocketCompressionEncoding,
-  getWebSocketCompressionPolicy, negotiateSseResponse, transportLabel } from "./request-compression.ts";
+  getWebSocketCompressionPolicy, negotiateSseResponse, directionalTransportLabel } from "./request-compression.ts";
 
 import { captureCheckpoint, hashCanonical, planCheckpoint, responseEventOutput, responseOutputItemsCapturable,
   type CheckpointCandidate, type ResponseCheckpoint } from "./response-checkpoints.ts";
@@ -559,7 +559,7 @@ export function createResponsesWebSocketBridge(
   let connectionLimitRetried = false;
   // Compression applies only at the real HTTP send; WS/JSON bridge input stays raw.
   const fallbackFetch = createResponsesHttpFetch(options.fetch, options.env, options.fixedProxy, options.proxyCa,
-    observer ? (encoding) => report("waiting", transportLabel("SSE", encoding)) : undefined, options.beforeNetworkRetry);
+    observer ? (encoding) => report("waiting", directionalTransportLabel("SSE", { upload: encoding })) : undefined, options.beforeNetworkRetry);
   const statusKey = transportKey(model.baseUrl, options.sessionId);
   // Both recovery policies bind to effective wire identity, never an unused API key.
   let checkpointKey = statusKey;
@@ -675,7 +675,10 @@ export function createResponsesWebSocketBridge(
       if (!replaySignal?.aborted) markNetworkFailure(error, "sse", true, "before_response");
       throw error;
     }
-    const transport = transportLabel("SSE", getRequestCompressionEncoding(response));
+    const transport = directionalTransportLabel("SSE", {
+      upload: getRequestCompressionEncoding(response),
+      download: response.headers.get("content-encoding") ?? undefined,
+    });
     if (response.ok) report("waiting output", transport);
     await notifyTransport(transport);
     const onLoss = (error: unknown) => markNetworkFailure(error, "sse", true, "stream");
@@ -966,7 +969,7 @@ export function createResponsesWebSocketBridge(
           pending.sentStore = body.store === true;
           const socket = acquired.connection.ws.socket as NodeWebSocket;
           const kind = body.previous_response_id ? "WS/continuation" : "WS/full";
-          const wsLabel = () => transportLabel(kind, getWebSocketCompressionEncoding(socket.platformSocket.extensions));
+          const wsLabel = () => directionalTransportLabel(kind, { bidirectional: getWebSocketCompressionEncoding(socket.platformSocket.extensions) });
           if (socket.readyState === 0) report("connecting", kind);
           pending.onSent = () => {
             if (checkpointProbe && pending?.sentStore) checkpointProbe.attempted = true;

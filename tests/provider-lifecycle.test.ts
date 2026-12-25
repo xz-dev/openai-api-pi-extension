@@ -817,7 +817,7 @@ test("registered SSE progress uses a session-local footer only when the host lac
     assert.equal(output.stopReason, "stop", output.errorMessage ?? "SSE response failed");
     return waiting;
   };
-  assert.match((await run({}))!, /^SSE(?: Zstd| gzip)? · waiting$/);
+  assert.match((await run({}))!, /^SSE(?: ↑Zstd| ↑gzip)? · waiting$/);
   assert.equal(statuses[0], "request");
   assert.match(statuses.at(-3)!, /^SSE.* · waiting output$/);
   assert.match(statuses.at(-2)!, /^SSE.* · response$/);

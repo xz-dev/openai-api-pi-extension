@@ -61,6 +61,7 @@ function assertUpload(body: unknown) {
 for (const [codec, encode] of Object.entries({ gzip: gzipSync, deflate: deflateSync, br: brotliCompressSync, zstd: zstdCompressSync })) {
   test(`SSE negotiates a ${codec}-only HTTP gateway when fetch can decode it`, async () => {
     const offers: string[] = [];
+    const labels: Array<string | undefined> = [];
     const events = sseEvents("resp_download").map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n";
     const http = createServer(async (req, res) => {
       if (req.url === "/capability") {
@@ -72,7 +73,7 @@ for (const [codec, encode] of Object.entries({ gzip: gzipSync, deflate: deflateS
       const offer = req.headers["accept-encoding"]?.toString() ?? "";
       offers.push(offer);
       res.setHeader("content-type", "text/event-stream");
-      if (offer.split(/,\s*/).includes(codec)) {
+      if (offer.split(/,\s*/).map((value) => value.split(";", 1)[0]).includes(codec)) {
         res.setHeader("content-encoding", codec);
         res.end(encode(events));
       } else res.end(events);
@@ -83,11 +84,16 @@ for (const [codec, encode] of Object.entries({ gzip: gzipSync, deflate: deflateS
       const decodes = await (await fetch(`${origin.url}/capability`)).text() === "probe";
       const result = await createOpenAIApiProvider().streamSimple(model(`${origin.url}/v1`),
         { messages: [{ role: "user", content: BIG, timestamp: 1 }] },
-        { apiKey: "test", transport: "sse", maxRetries: 0 }).result();
+        { apiKey: "test", transport: "sse", maxRetries: 0, onTransport: (label) => { labels.push(label); } }).result();
       assert.equal(result.stopReason, "stop", result.errorMessage);
       assert.ok(result.content.some((c) => c.type === "text" && c.text === "ok"));
       assert.equal(offers.length, 1);
-      assert.equal(offers[0].split(/,\s*/).includes(codec), decodes, `offer: ${offers[0]}`);
+      assert.equal(offers[0].split(/,\s*/).map((value) => value.split(";", 1)[0]).includes(codec), decodes, `offer: ${offers[0]}`);
+      if (codec === "zstd") assert.equal(offers[0], decodes
+        ? "zstd;q=1.0, gzip;q=0.9, deflate;q=0.8, br;q=0.1"
+        : "gzip;q=1.0, deflate;q=0.8, br;q=0.1");
+      const download = { gzip: "gzip", deflate: "DEFLATE", br: "Brotli", zstd: "Zstd" }[codec];
+      assert.deepEqual(labels, [decodes ? `SSE ↑Zstd ↓${download}` : "SSE ↑Zstd"]);
     } finally { await origin.close(); }
   });
 }
@@ -135,7 +141,7 @@ test("direct SSE request compresses the JSON body on the wire", async () => {
   assert.equal(bodies.length, 1);
   assert.deepEqual(encodings, ["zstd"]);
   assertUpload(bodies[0]);
-  assert.deepEqual(labels, ["SSE Zstd"]);
+  assert.deepEqual(labels, ["SSE ↑Zstd"]);
 });
 
 for (const secure of [false, true]) {
@@ -450,7 +456,7 @@ test(`auto SSE fallback labels the final upload encoding: ${acceptedEncoding ?? 
   const index = uploadCodecs.indexOf(acceptedEncoding);
   assert.deepEqual(encodings, uploadCodecs.slice(0, index + 1));
   assert.equal(generations, 1);
-  const expectedLabels = ["SSE Zstd", "SSE gzip", "SSE DEFLATE", "SSE Brotli", "SSE"];
+  const expectedLabels = ["SSE ↑Zstd", "SSE ↑gzip", "SSE ↑DEFLATE", "SSE ↑Brotli", "SSE"];
   assert.deepEqual(labels, [expectedLabels[index]]);
 });
 }

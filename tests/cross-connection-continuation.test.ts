@@ -470,7 +470,7 @@ test("compressed reconnect labels preserve negotiated extensions and isolate obs
   const first = await h.turn(); await h.disconnect(); await h.turn(extended(first.responseId));
   assert.equal(h.frames.length, 2);
   assert.equal(h.frames[1].body.previous_response_id, first.responseId);
-  assert.deepEqual(h.labels, ["WS/full DEFLATE", "WS/continuation DEFLATE"]);
+  assert.deepEqual(h.labels, ["WS/full ⇄DEFLATE", "WS/continuation ⇄DEFLATE"]);
 });
 
 for (const status of [401, 503]) test(`stored reconnect handshake ${status} never falls back to full HTTP replay`, async (t) => {

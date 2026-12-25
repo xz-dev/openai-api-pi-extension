@@ -1,7 +1,7 @@
 import { X509Certificate } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { validateFixedProxyUrl } from "@xz-dev/ai-transport";
+import { validateFixedProxyUrl } from "pi-extension-utils/transport";
 import { parseConfigYaml, parseMetadataConfigValue, type MetadataConfigOptions } from "./metadata-config.ts";
 import { MetadataConfigError } from "./model-metadata.ts";
 

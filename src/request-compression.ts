@@ -1,16 +1,20 @@
 import * as zlib from "node:zlib";
 import semver from "semver";
 import * as piAI from "@earendil-works/pi-ai";
-import * as shared from "@xz-dev/ai-transport";
+import * as shared from "pi-extension-utils/transport";
 import { isTransientNetworkError } from "./network-recovery.ts";
-import { observeRequestDispatch } from "@xz-dev/ai-transport/progress";
+import { observeRequestDispatch } from "pi-extension-utils/transport/progress";
 
 const host = piAI as typeof piAI & Partial<typeof shared>;
 // Use one implementation so the sender and label reader share response state.
+// directionalTransportLabel is the capability marker for the current shared
+// transport policy. Older host helpers use older codec levels, so falling back
+// to the pinned implementation is safer than silently mixing policy generations.
 const compression = typeof host.createRequestCompressionFetch === "function" &&
   typeof host.getRequestCompressionEncoding === "function" &&
   typeof host.getWebSocketCompressionEncoding === "function" &&
   typeof host.getWebSocketCompressionPolicy === "function" &&
+  typeof host.directionalTransportLabel === "function" &&
   typeof host.transportLabel === "function"
   ? host as typeof shared
   : shared;
@@ -20,14 +24,18 @@ export const {
   getRequestCompressionEncoding,
   getWebSocketCompressionEncoding,
   getWebSocketCompressionPolicy,
+  directionalTransportLabel,
   transportLabel,
 } = compression;
 
 // Node fetch advertises fewer codecs on HTTP than it decodes. Undici added
 // Zstd response decoding in 7.11; Node 22's zlib alone is not sufficient.
 const undici = semver.valid(process.versions.undici);
+// Keep several codecs for gateway compatibility, but make the interactive
+// latency preference explicit: fast Zstd first, mature gzip next, then the
+// deflate/Brotli compatibility fallbacks.
 const sseEncodings = undici && semver.gte(undici, "7.11.0") && typeof zlib.createZstdDecompress === "function"
-  ? "gzip, deflate, br, zstd" : "gzip, deflate, br";
+  ? "zstd;q=1.0, gzip;q=0.9, deflate;q=0.8, br;q=0.1" : "gzip;q=1.0, deflate;q=0.8, br;q=0.1";
 
 export function negotiateSseResponse(request: Request): void {
   const { headers } = request;
