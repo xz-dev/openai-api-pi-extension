@@ -30,6 +30,9 @@ under explicit `sse`, `websocket`, `websocket-cached` and `auto`.
 A local SDK deadline before the first WS event does not start a network retry,
 even if the peer immediately acknowledges the client close with code 1000.
 The outcome remains unknown. A separate host retry can still start another turn.
+If a later handshake fails after an earlier WS create may have reached the
+server, the final error preserves that warning. The number of transport attempts
+does not indicate how many requests ran or incurred charges.
 
 Before any assistant output state exists, a transient network loss may start a
 fresh `response.create`, even when the prior send was ambiguous and might have

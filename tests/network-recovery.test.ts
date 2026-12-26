@@ -99,7 +99,7 @@ async function wireServer(t: import("node:test").TestContext, handlers: {
   });
   const address = http.address();
   assert.ok(address && typeof address === "object");
-  return { posts, gets, wsFrames, baseUrl: `http://127.0.0.1:${address.port}/v1` };
+  return { http, posts, gets, wsFrames, baseUrl: `http://127.0.0.1:${address.port}/v1` };
 }
 
 function model(baseUrl: string) {
@@ -139,6 +139,7 @@ for (const method of methods) for (const transport of transports) {
     }).result();
     assert.equal(output.stopReason, "stop", output.errorMessage);
     assert.equal(output.content[0]?.type, "text");
+    assert.ok(!output.diagnostics?.some((entry) => entry.type === "provider_ws_execution_unknown"));
     assert.deepEqual(host.networkRetryCalls, [{ baseMs: 1000, maxMs: 1500 }]);
     assert.ok(labels.length > 0);
     assert.ok(labels.every((label) => !label?.includes("/recovery")),
@@ -154,6 +155,28 @@ for (const method of methods) for (const transport of transports) {
 }
 
 for (const method of methods) {
+  for (const creates of [0, 1]) test(`${method}: handshake losses after ${creates} WS creates`, { timeout: 5_000 }, async (t) => {
+    resetHost();
+    const server = await wireServer(t, { ws: (_body, socket) => socket.terminate() });
+    let upgrades = 0;
+    server.http.prependListener("upgrade", (_request, socket) => {
+      if (++upgrades > creates) socket.destroy();
+    });
+    const stream = createOpenAIApiProvider()[method](model(server.baseUrl), context, {
+      apiKey: "recovery-key", transport: "websocket", maxRetries: 0, responseCheckpointExclude: ["*"],
+    });
+    const events = [];
+    for await (const event of stream) events.push(event.type);
+    const output = await stream.result();
+    assert.deepEqual(events.filter((type) => type !== "start"), ["error"]);
+    assert.deepEqual([upgrades, server.wsFrames.length, server.posts.length, server.gets.length], [4, creates, 0, 0]);
+    assert.equal(host.networkRetryCalls.length, 3);
+    assert.match(output.errorMessage ?? "", /after 4 transport attempts/);
+    assert.equal(/earlier.*outcome unknown/i.test(output.errorMessage ?? ""), creates === 1);
+    const unknown = output.diagnostics?.filter((entry) => entry.type === "provider_ws_execution_unknown") ?? [];
+    assert.deepEqual(unknown.map((entry) => entry.details), creates ? [{ phase: "before_first_event", earlierAttempt: true }] : []);
+  });
+
   test(`${method}: pre-output transient recovery exhausts after initial plus three paid waits`, { timeout: 5_000 }, async (t) => {
     resetHost();
     const server = await wireServer(t, {
@@ -167,6 +190,7 @@ for (const method of methods) {
     assert.equal(output.stopReason, "error");
     assert.match(output.errorMessage ?? "", /after 4 transport attempts/);
     assert.equal(server.wsFrames.length, 4);
+    assert.equal(output.diagnostics?.filter((entry) => entry.type === "provider_ws_execution_unknown").length, 1);
     assert.equal(server.posts.length, 0);
     assert.deepEqual(host.networkRetryCalls, [
       { baseMs: 1000, maxMs: 1500 },

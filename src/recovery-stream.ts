@@ -83,6 +83,7 @@ export function wrapNetworkRecoveryStream(
 ): AssistantMessageEventStream {
   const target = createAssistantMessageEventStream();
   void (async () => {
+    let earlierUnknownPhase: "before_first_event" | "after_first_event" | undefined;
     for (;;) {
       const attempt = startAttempt();
       let heldStart: Extract<AssistantMessageEvent, { type: "start" }> | undefined;
@@ -121,6 +122,7 @@ export function wrapNetworkRecoveryStream(
         (!premature || /^OpenAI Responses stream ended (?:before a terminal response event|without a stop reason)$/.test(output.errorMessage ?? ""));
       const referenceRepair = attempt.referenceRepairAttempted()
         || output.diagnostics?.some((diagnostic) => diagnostic.type === "provider_reference_repair_terminal") === true;
+      const wsUnknown = output.diagnostics?.find((diagnostic) => diagnostic.type === "provider_ws_execution_unknown");
       if (
         terminal.type === "error" &&
         transient &&
@@ -131,6 +133,9 @@ export function wrapNetworkRecoveryStream(
         !signal?.aborted &&
         await budget.beforeRetry(signal)
       ) {
+        // Keep only the bridge's classification, never a hidden attempt's error or close reason.
+        const phase = wsUnknown?.details?.phase;
+        if (phase === "before_first_event" || phase === "after_first_event") earlierUnknownPhase ??= phase;
         continue;
       }
       if (terminal.type === "error" && signal?.aborted) {
@@ -139,6 +144,13 @@ export function wrapNetworkRecoveryStream(
         terminal = { ...terminal, reason: "aborted", error: output };
       } else if (terminal.type === "error" && transient && failure && output.stopReason === "error") {
         finalizeNetworkError(output, failure, budget, outputObserved);
+      }
+      if (earlierUnknownPhase && !wsUnknown && output.stopReason === "error") {
+        appendAssistantMessageDiagnostic(output, {
+          type: "provider_ws_execution_unknown", timestamp: Date.now(),
+          details: { phase: earlierUnknownPhase, earlierAttempt: true },
+        });
+        output.errorMessage = `${output.errorMessage ?? "Request failed."} An earlier WS create may have reached the server; outcome unknown. Check before resubmitting.`;
       }
       if (heldStart) target.push(heldStart);
       target.push(terminal);
