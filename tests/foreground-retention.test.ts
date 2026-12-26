@@ -12,7 +12,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocketServer } from "ws";
 import { ResponsesWS } from "openai/resources/responses/ws";
-import { decodeJsonBody } from "./fixtures/wire-decode.ts";
+import { decodeJsonBody, readJsonBody } from "./fixtures/wire-decode.ts";
 import { createOpenAIApiProvider } from "../index.ts";
 import { formatRecoveryDiagnostics } from "../src/recovery-observability.ts";
 import { closeResponsesWebSockets, createResponsesWebSocketBridge } from "../src/responses-websocket-fetch.ts";
@@ -407,5 +407,160 @@ for (const { method, transport, phase } of [...live, ...offline, ...defaults]) {
     assert.ok(diagnostics.includes(phase === "offline-failed" ? "outcome=failed" : "outcome=completed"));
     if (transport === "auto") assert.ok(diagnostics.includes("fallback=websocket→sse"));
     assert.ok(![diagnostics, ...logs].some(s => s.includes(proof) || s.includes("fixture-key")), "diagnostic leak");
+  });
+}
+
+for (const cancelFirst of [false, true]) {
+  test(`foreground same-session siblings: ${cancelFirst ? "cancel first" : "late abort after completion"}`,
+    { skip: !keeper || !relay, timeout: 15000 }, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "retention-siblings-"));
+    const keeperLogs: string[] = [], relayLogs: string[] = [];
+    const key = "fixture-private-key", rotated = "fixture-rotated-key", prompt = "fixture-private-prompt";
+    const runs = ["parent", "left", "right"].map((name, n) => ({
+      id: "", proof: "", visible: "", chunk: `private-${name}`, count: n + 1,
+      prefix: `private-${name}`.repeat(n + 1), suffix: `private-tail-${name}`,
+      controller: new AbortController(), ready: Promise.withResolvers<void>(), resumed: Promise.withResolvers<void>(),
+      stopped: Promise.withResolvers<void>(), cancelled: Promise.withResolvers<number>(),
+      requests: [] as string[], cut: Promise.withResolvers<() => Promise<void>>(),
+      tail: Promise.withResolvers<void>(), finish: Promise.withResolvers<void>(),
+    }));
+    const [parent, left, right] = runs;
+    const inputs: unknown[] = [];
+    const upstream = createServer(async (req, res) => {
+      assert.ok(!req.headers["x-responses-operation"] && !req.headers["x-responses-retention"]);
+      if (req.url?.startsWith("/v1/sub2api/billing")) { res.end("{}"); return; }
+      assert.equal(req.method, "POST");
+      const run = runs[inputs.length]!;
+      inputs.push((await readJsonBody(req) as { input: unknown }).input);
+      res.on("close", () => run.stopped.resolve());
+      const { prefix, suffix } = run;
+      const id = `resp_${suffix}`;
+      const item = { id: `msg_${id}`, type: "message", role: "assistant", status: "completed",
+        content: [{ type: "output_text", text: prefix + suffix, annotations: [] }] };
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const send = (event: unknown) => res.write(`data: ${JSON.stringify(event)}\n\n`);
+      send({ type: "response.created", response: { id, status: "in_progress", output: [] } });
+      send({ type: "response.output_item.added", output_index: 0, item: { ...item, content: [] } });
+      const delta = (text: string) => send({ type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: text });
+      for (let i = 0; i < run.count; i++) delta(run.chunk);
+      if (run !== parent) await run.tail.promise;
+      delta(suffix);
+      if (run !== parent) await run.finish.promise;
+      if (res.destroyed) return;
+      send({ type: "response.output_item.done", output_index: 0, item });
+      send({ type: "response.completed", response: { id, status: "completed", output: [item], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } });
+      res.end();
+    });
+    const old = process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL;
+    t.after(() => {
+      for (const run of runs) { run.tail.resolve(); run.finish.resolve(); }
+      upstream.closeAllConnections(); upstream.close();
+      if (old === undefined) delete process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL;
+      else process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL = old;
+    });
+    const keep = await start(t, keeper!, await listen(upstream), { STORE_DIR: dir, FOREGROUND_RETENTION: "true" }, keeperLogs);
+    const edge = await start(t, relay!, keep, { WS_PING_INTERVAL: "15s" }, relayLogs);
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const baseUrl = `http://${host}:${edge}/v1`;
+    process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL = baseUrl;
+    const provider = createOpenAIApiProvider();
+    const sessionId = "fixture-siblings";
+    const turn = async (run: typeof runs[number]) => {
+      const send: typeof fetch = async (input, init) => {
+        const req = new Request(input, init);
+        const url = new URL(req.url);
+        assert.equal(url.origin, new URL(baseUrl).origin);
+        run.requests.push(`${req.method} ${url.pathname}${url.search}`);
+        if (url.pathname !== "/v1/responses") {
+          assert.ok(req.headers.get("x-responses-operation") === run.proof && req.redirect === "error");
+          const response = await fetch(req);
+          if (url.pathname.endsWith("/cancel")) run.cancelled.resolve(response.status);
+          return response;
+        }
+        const body = decodeJsonBody(Buffer.from(await req.clone().arrayBuffer()), req.headers.get("content-encoding")) as { previous_response_id?: string };
+        assert.ok(body.previous_response_id === (run === parent ? undefined : parent.id));
+        const response = await fetch(req);
+        run.proof = response.headers.get("x-responses-operation") ?? "";
+        assert.equal(run.proof.length, 43);
+        if (run === parent) return response;
+        // End only this downstream reader, without aborting the caller or the retained producer.
+        const reader = response.body!.getReader();
+        run.cut.resolve(() => reader.cancel());
+        return new Response(new ReadableStream({ async pull(controller) {
+          const chunk = await reader.read();
+          if (chunk.done) controller.close(); else controller.enqueue(chunk.value);
+        } }), { headers: response.headers });
+      };
+      const stream = provider.streamSimple({
+        id: "fixture", name: "Fixture", provider: "openai-api-extension", api: "openai-responses", baseUrl,
+        reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 64000, maxTokens: 1024,
+      }, { messages: [{ role: "user", content: prompt, timestamp: 1 }] }, {
+        apiKey: key, sessionId, transport: "sse", fetch: send, maxRetries: 0,
+        signal: AbortSignal.any([run.controller.signal, AbortSignal.timeout(11000)]),
+        onPayload: (payload: any) => ({ ...payload, store: true, previous_response_id: run === parent ? undefined : parent.id }),
+      });
+      for await (const event of stream) {
+        if (event.type !== "text_delta") continue;
+        if (!run.id) run.id = event.partial.responseId ?? "";
+        assert.ok(run.id && run.id === event.partial.responseId, "response identity changed");
+        run.visible += event.delta;
+        if (run.visible === run.prefix) run.ready.resolve();
+        if (run.visible === run.prefix + run.suffix) run.resumed.resolve();
+      }
+      return stream.result();
+    };
+    const p = await turn(parent);
+    assert.ok(p.stopReason === "stop" && parent.id && p.responseId === parent.id);
+    const first = turn(left);
+    await left.ready.promise;
+    const second = turn(right);
+    await right.ready.promise;
+    assert.ok(JSON.stringify(inputs[1]) === JSON.stringify(inputs[2]) && JSON.stringify(inputs[1]).includes(prompt));
+    assert.equal(new Set(runs.map(run => run.proof)).size, 3);
+    assert.ok(runs.every(run => run.id) && new Set(runs.map(run => run.id)).size === 3);
+    for (const [credential, proof] of [[rotated, right.proof], [key, left.proof]]) {
+      for (const cancel of [false, true]) {
+        const res = await fetch(`${baseUrl}/responses/${right.id}${cancel ? "/cancel" : "?stream=true&starting_after=0"}`, {
+          method: cancel ? "POST" : "GET", headers: { authorization: `Bearer ${credential}`, "x-responses-operation": proof }, redirect: "error",
+        });
+        await res.body?.cancel();
+        assert.equal(res.status, 404);
+      }
+    }
+    for (const run of [right, left]) {
+      await (await run.cut.promise)();
+      run.tail.resolve();
+      await run.resumed.promise;
+    }
+    if (!cancelFirst) {
+      left.finish.resolve();
+      assert.equal((await first).stopReason, "stop");
+    }
+    left.controller.abort();
+    if (cancelFirst) {
+      assert.equal(await left.cancelled.promise, 200);
+      await left.stopped.promise;
+      assert.equal((await first).stopReason, "aborted");
+    }
+    right.finish.resolve();
+    assert.equal((await second).stopReason, "stop");
+    assert.equal(inputs.length, 3);
+    for (const run of [left, right]) {
+      assert.ok(run.visible === run.prefix + run.suffix);
+      assert.equal(run.requests.length, run === left && cancelFirst ? 3 : 2);
+      assert.ok(run.requests[0] === "POST /v1/responses");
+      assert.ok(run.requests[1] === `GET /v1/responses/${run.id}?stream=true&starting_after=${run.count + 1}`);
+      if (run === left && cancelFirst) assert.ok(run.requests[2] === `POST /v1/responses/${run.id}/cancel`);
+    }
+    const diagnostics = formatRecoveryDiagnostics(baseUrl, sessionId).join("\n");
+    for (const run of runs) {
+      assert.ok(!diagnostics.includes(run.id), "raw response ID in diagnostics");
+      assert.ok(!keeperLogs.join("").includes(run.id), "raw response ID in Keeper logs");
+      assert.ok(!relayLogs.join("").includes(run.id), "raw response ID in relay logs");
+    }
+    const captured = keeperLogs.join("") + relayLogs.join("") + diagnostics;
+    for (const secret of [key, rotated, prompt, ...runs.flatMap(run => [run.proof, run.chunk, run.suffix])]) {
+      assert.ok(!captured.includes(secret), "credential, proof or payload in fixture logs or diagnostics");
+    }
   });
 }
