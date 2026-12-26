@@ -111,6 +111,93 @@ for (const mode of ["untrusted", "store-false", "no-proof", "duplicate-proof", "
   });
 }
 
+for (const mode of ["drain", "cancel", "keeper-off"] as const) {
+  test(`foreground rollback: ${mode}`, { skip: !keeper || !relay, timeout: 10000 }, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "retention-rollback-"));
+    const previous = process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL;
+    const logs: string[] = [];
+    const finish = Promise.withResolvers<void>();
+    const stopped = Promise.withResolvers<void>();
+    const cancelled = Promise.withResolvers<number>();
+    let creates = 0, checks = 0, gets = 0;
+    const upstream = createServer(async (req, res) => {
+      assert.ok(!req.headers["x-responses-retention"] && !req.headers["x-responses-operation"]);
+      if (req.url?.startsWith("/v1/sub2api/billing")) { checks++; res.end("{}"); return; }
+      assert.equal(req.method, "POST");
+      const n = ++creates;
+      req.resume();
+      const id = `resp_control_${n}`;
+      const item = { id: "msg_a", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "ok", annotations: [] }] };
+      const emit = (event: unknown) => res.write(`data: ${JSON.stringify(event)}\n\n`);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      emit({ type: "response.created", response: { id, status: "in_progress", output: [] } });
+      emit({ type: "response.output_item.added", item: { ...item, content: [] }, output_index: 0 });
+      emit({ type: "response.output_text.delta", item_id: "msg_a", output_index: 0, content_index: 0, delta: "ok" });
+      if (n === 1) {
+        res.on("close", () => stopped.resolve());
+        await finish.promise;
+      }
+      if (res.destroyed) return;
+      emit({ type: "response.output_item.done", item, output_index: 0 });
+      emit({ type: "response.completed", response: { id, status: "completed", output: [item], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } });
+      res.end();
+    });
+    t.after(() => {
+      finish.resolve();
+      upstream.closeAllConnections(); upstream.close();
+      if (previous === undefined) delete process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL;
+      else process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL = previous;
+    });
+    const up = await listen(upstream);
+    const keep = await start(t, keeper!, up, { STORE_DIR: dir, FOREGROUND_RETENTION: String(mode !== "keeper-off") }, logs);
+    const edge = await start(t, relay!, keep, { WS_PING_INTERVAL: "15s" }, logs);
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const baseUrl = `http://${host}:${edge}/v1`;
+    process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL = baseUrl;
+    const negotiations: boolean[][] = [];
+    const send: typeof fetch = async (input, init) => {
+      const req = new Request(input, init);
+      if (req.method === "GET") gets++;
+      const response = await fetch(req);
+      if (req.url.endsWith("/cancel")) {
+        assert.ok(req.headers.has("x-responses-operation"));
+        cancelled.resolve(response.status);
+      } else {
+        negotiations.push([req.headers.has("x-responses-retention"), response.headers.has("x-responses-operation")]);
+      }
+      return response;
+    };
+    const provider = createOpenAIApiProvider();
+    const startTurn = (signal: AbortSignal) => provider.streamSimple({
+      id: "fixture", name: "Fixture", provider: "openai-api-extension", api: "openai-responses", baseUrl,
+      reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 64000, maxTokens: 1024,
+    }, { messages: [{ role: "user", content: "fixture", timestamp: 1 }] }, {
+      apiKey: "fixture-key", transport: "sse", fetch: send, maxRetries: 0, signal,
+      onPayload: (payload: any) => ({ ...payload, store: true }),
+    });
+    const ctl = new AbortController();
+    const first = startTurn(AbortSignal.any([ctl.signal, AbortSignal.timeout(7000)]));
+    let switched = false;
+    for await (const event of first) {
+      if (event.type !== "text_delta" || switched) continue;
+      switched = true;
+      delete process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL;
+      const ordinary = await startTurn(AbortSignal.timeout(3000)).result();
+      assert.equal(ordinary.stopReason, "stop");
+      if (mode === "cancel") ctl.abort();
+      else finish.resolve();
+    }
+    assert.ok(switched);
+    assert.equal((await first.result()).stopReason, mode === "cancel" ? "aborted" : "stop");
+    if (mode === "cancel") {
+      assert.equal(await cancelled.promise, 200);
+      await stopped.promise;
+    }
+    assert.deepEqual(negotiations, [[true, mode !== "keeper-off"], [false, false]]);
+    assert.deepEqual([creates, checks, gets], [2, mode === "cancel" ? 1 : 0, 0]);
+  });
+}
+
 const live = (["stream", "streamSimple"] as const).flatMap(method =>
   (["sse", "auto", "websocket"] as const).map(transport => ({ method, transport, phase: "live" as const })));
 const offline = (["sse", "auto"] as const).flatMap(transport =>
