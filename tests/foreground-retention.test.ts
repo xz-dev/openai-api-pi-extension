@@ -111,8 +111,12 @@ for (const mode of ["untrusted", "store-false", "no-proof", "duplicate-proof", "
   });
 }
 
-for (const method of ["stream", "streamSimple"] as const) for (const transport of ["sse", "auto", "websocket"] as const) {
-  test(`${method}/${transport}: cut event 43 between Pi and the real relay + Keeper`, { skip: !keeper || !relay, timeout: 15000 }, async (t) => {
+const live = (["stream", "streamSimple"] as const).flatMap(method =>
+  (["sse", "auto", "websocket"] as const).map(transport => ({ method, transport, phase: "live" as const })));
+const offline = (["sse", "auto"] as const).flatMap(transport =>
+  (["offline-completed", "offline-failed"] as const).map(phase => ({ method: "streamSimple" as const, transport, phase })));
+for (const { method, transport, phase } of [...live, ...offline]) {
+  test(`${method}/${transport} ${phase}: cut event 43 between Pi and the real relay + Keeper`, { skip: !keeper || !relay, timeout: 15000 }, async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "retention-integration-"));
     const logs: string[] = [];
     let creates = 0, upgrades = 0, checks = 0, cuts = 0, gets = 0;
@@ -130,7 +134,11 @@ for (const method of ["stream", "streamSimple"] as const) for (const transport o
       for (const char of short) delta(char);
       await prefix.promise;
       delta(suffix);
-      await attached.promise;
+      if (phase === "live") await attached.promise;
+      if (phase === "offline-failed") {
+        send({ type: "response.failed", response: { id, status: "failed", output: [], error: { code: "fixture_failure", message: "fixture failed" } } });
+        return;
+      }
       send({ type: "response.output_item.done", output_index: 0, item });
       send({ type: "response.completed", response: { id, status: "completed", output: [item], usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 } } });
     };
@@ -167,7 +175,7 @@ for (const method of ["stream", "streamSimple"] as const) for (const transport o
     });
     const keep = await start(t, keeper!, up, { STORE_DIR: dir, FOREGROUND_RETENTION: "true" }, logs);
     const edge = await start(t, relay!, keep, { WS_PING_INTERVAL: "15s" }, logs);
-    let cut = false;
+    let cut = false, receivedTail = false;
     const sockets = new Set<Socket>();
     const fault = tcpServer(client => {
       const remote = connect(edge, host);
@@ -178,13 +186,26 @@ for (const method of ["stream", "streamSimple"] as const) for (const transport o
       }
       client.pipe(remote);
       client.on("close", () => remote.destroy());
-      remote.on("end", () => client.end());
-      remote.on("data", data => {
-        if (!cut) { client.write(data); return; }
+      let held = Buffer.alloc(0);
+      const drop = () => {
         cut = false;
         cuts++;
-        client.end(data.subarray(0, Math.max(1, Math.floor(data.length / 2))));
+        client.end(held.subarray(0, 12));
         remote.destroy();
+      };
+      remote.on("end", () => {
+        if (held.length && cut) { receivedTail = true; drop(); }
+        else client.end();
+      });
+      remote.on("data", data => {
+        if (!cut) { client.write(data); return; }
+        held = Buffer.concat([held, data]);
+        assert.ok(held.length < 65536);
+        if (phase === "live") drop();
+        else if (transport === "sse" && held.includes("\r\n0\r\n\r\n")) {
+          receivedTail = true;
+          drop();
+        }
       });
     });
     const baseUrl = `http://${host}:${await listen(fault)}/v1`;
@@ -202,6 +223,7 @@ for (const method of ["stream", "streamSimple"] as const) for (const transport o
     const send: typeof fetch = async (input, init) => {
       const request = new Request(input, init);
       if (request.method === "GET") {
+        if (phase !== "live") assert.ok(receivedTail, "GET started before the relay ended the original response");
         gets++;
         const url = new URL(request.url);
         assert.equal(url.origin, new URL(baseUrl).origin);
@@ -237,7 +259,12 @@ for (const method of ["stream", "streamSimple"] as const) for (const transport o
       assert.ok(!labels.includes("SSE/recovery"));
       return;
     }
-    assert.deepEqual([gets, checks, terminals, output.stopReason, output.usage.totalTokens], [1, 1, 1, "stop", 5]);
+    if (phase === "offline-failed") {
+      assert.deepEqual([gets, checks, terminals, output.stopReason], [1, 1, 0, "error"]);
+      assert.ok(output.errorMessage?.includes("fixture failed"), "lost original failure");
+    } else {
+      assert.deepEqual([gets, checks, terminals, output.stopReason, output.usage.totalTokens], [1, 1, 1, "stop", 5]);
+    }
     assert.ok(visible === short + suffix, "duplicate or missing visible text");
     assert.equal(labels.filter(l => l === "SSE/recovery").length, 1);
     const diagnostics = formatRecoveryDiagnostics(baseUrl, "fixture").join("\n");
