@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
 import { createModels, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { discoverAndLoadExtensions, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
-import { createOpenAIApiProvider } from "../index.ts";
+import { catalogScope, createOpenAIApiProvider } from "../index.ts";
 import { closeResponsesWebSockets, createResponsesWebSocketBridge } from "../src/responses-websocket-fetch.ts";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/compat";
 import { readJsonBody } from "./fixtures/wire-decode.ts";
@@ -1143,7 +1143,9 @@ test("stock/fork models.json capability survives real runtime and real extension
   await writeFile(join(h.dir, "auth.json"), JSON.stringify({ "openai-api-extension": { type: "api_key", key: h.options.apiKey,
     env: { OPENAI_API_EXTENSION_BASE_URL: h.model.baseUrl } } }));
   const runtime = await ModelRuntime.create({ authPath: join(h.dir, "auth.json"), modelsPath: join(h.dir, "models.json"), refreshOnCreate: false,
-    modelsStore: { read: async (id: string) => id === "openai-api-extension" ? { models: [{ ...h.model, compat: undefined }], checkedAt: Date.now() } : undefined,
+    modelsStore: { read: async (id: string) => id === "openai-api-extension" ? {
+      models: [{ ...h.model, compat: undefined }], checkedAt: Date.now(), scope: catalogScope(h.model.baseUrl, h.options.apiKey),
+    } : undefined,
       write: async () => {}, delete: async () => {} } });
   runtime.registerNativeProvider(provider);
   await runtime.refresh({ allowNetwork: false });
