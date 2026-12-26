@@ -59,6 +59,8 @@ for (const mode of ["untrusted", "store-false", "no-proof", "duplicate-proof", "
     const proof = "A".repeat(43);
     const event = { type: "response.created", sequence_number: 0, response: { id: "resp_fixture", background: false } };
     const frame = (data: unknown) => `data: ${JSON.stringify(data)}\n\n`;
+    const deltas = Array.from({ length: 42 }, (_, i) => ({ type: "response.output_text.delta", sequence_number: i + 1, delta: "a" }));
+    const last = deltas[41]!;
     const calls: string[] = [];
     const sent: typeof fetch = async (input, init) => {
       const req = new Request(input, init);
@@ -71,7 +73,7 @@ for (const mode of ["untrusted", "store-false", "no-proof", "duplicate-proof", "
         const headers = new Headers({ "content-type": "text/event-stream", "x-responses-retention": "v1; grace=300" });
         if (mode !== "no-proof") headers.append("x-responses-operation", proof);
         if (mode === "duplicate-proof") headers.append("x-responses-operation", proof);
-        return new Response(frame(event), { headers });
+        return new Response(frame(event) + deltas.map(frame).join(""), { headers });
       }
       assert.ok(req.headers.get("x-responses-operation") === proof && !req.headers.has("x-responses-retention"));
       assert.equal(req.redirect, "error");
@@ -79,11 +81,11 @@ for (const mode of ["untrusted", "store-false", "no-proof", "duplicate-proof", "
         assert.equal(url.pathname, "/v1/responses/resp_fixture/cancel");
         return new Response(null);
       }
-      assert.equal(url.search, "?stream=true&starting_after=0");
+      assert.equal(url.search, "?stream=true&starting_after=42");
       if (mode === "redirect") return new Response(null, { status: 302, headers: { location: "https://wrong.invalid/" } });
-      const tail = { type: "response.completed", sequence_number: mode === "gap" ? 2 : 1,
+      const tail = { type: "response.completed", sequence_number: mode === "gap" ? 44 : 43,
         response: { id: mode === "wrong-id" ? "resp_other" : event.response.id, status: "completed" } };
-      return new Response(frame({ type: "keepalive" }) + frame(mode === "conflict" ? { ...event, extra: true } : event) + frame(tail),
+      return new Response(frame({ type: "keepalive" }) + frame(mode === "conflict" ? { ...last, delta: "b" } : last) + frame(tail),
         { headers: { "content-type": "text/event-stream" } });
     };
     const bridge = createResponsesWebSocketBridge({ id: "fixture", provider: "openai-api-extension", api: "openai-responses", baseUrl } as never, {
@@ -103,6 +105,7 @@ for (const mode of ["untrusted", "store-false", "no-proof", "duplicate-proof", "
       if (mode === "duplicate") {
         const output = await response.text();
         assert.equal(output.match(/response.created/g)?.length, 1);
+        assert.equal(output.match(/response.output_text.delta/g)?.length, 42);
         assert.equal(output.match(/response.completed/g)?.length, 1);
       } else {
         await assert.rejects(response.text(), /abort|Conflicting|gap|changed|rejected/i);
