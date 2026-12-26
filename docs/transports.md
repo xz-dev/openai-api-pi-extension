@@ -84,6 +84,13 @@ Where the host exposes `onTransport(transport, model)`, bridge requests report
 `WS/full`, `WS/continuation`, or actual fallback `SSE`, never the internal SSE
 parser mode. Continuation labels describe the sent parent reference, not a
 server cache hit. Observer failures do not retry inference.
+Only same-response recovery uses a `/recovery` label. An explicit background
+retrieval is always `SSE/recovery`, even when the lost operation originated on
+WS: the retrieval wire transport is an HTTP GET, not a WS attach. A fresh
+`response.create` after a network loss, an ordinary full upload, a continuation,
+and ordinary WS-to-SSE fallback are new generation attempts and are **not**
+labeled recovery. `WS/recovery` is reserved for a future real same-response WS
+resume path; no such path is wired in this plugin.
 
 ## Request progress
 
@@ -204,11 +211,27 @@ Run:
 /provider-info
 ```
 
-The command probes the configured gateway with the effective API key and shows
-the last transport this plugin actually used, Pi's configured transport, server
-URL, connection/key validity, and live usable model count. Before the first
-model request, actual transport is reported as `not connected yet`. It never
-prints the API key.
+The command reads the most recent scoped catalog result without a network
+probe. It shows the actual and configured transports and the server URL.
+A prior successful validation does not prove current availability. Before the first
+model request, actual transport is reported as `not connected yet`.
+
+It also prints session-scoped recovery diagnostics: the latest HTTP initial-create
+and WS 101 handshake observations, and the latest actual same-response recovery
+events with cursor, attempt count, structured transport error or retrieval rejection
+status, origin and fallback when those facts exist. Diagnostics are reset with the
+existing session socket lifecycle and never retain response IDs, credentials, or
+opaque operation proofs.
+
+The future foreground-replay handshake contract is observational only here. An
+initial create offer is `X-Responses-Retention: v1` and carries no operation
+proof. A confirming HTTP 200 or WS 101 carries exactly
+`X-Responses-Retention: v1; grace=300` plus one opaque `X-Responses-Operation`
+proof (32 random bytes, base64url without padding, 43 characters). Missing or
+duplicate fields, malformed proof, or an early unaccompanied HTTP 200 are
+unconfirmed. This plugin does not yet send the offer, does not treat an observed
+pair as negotiated or as proof of replay health, and does not authorize or wire
+foreground replay. That enablement is separate future work.
 
 ## Request compression
 

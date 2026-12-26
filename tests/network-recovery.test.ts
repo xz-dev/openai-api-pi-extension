@@ -7,6 +7,7 @@ import { openAIResponsesApi } from "@earendil-works/pi-ai/compat";
 import { WebSocketServer } from "ws";
 import { createNetworkRecoveryBudget, isOutputStateEvent } from "../src/network-recovery.ts";
 import { closeResponsesWebSockets } from "../src/responses-websocket-fetch.ts";
+import { getRecoveryDiagnostics } from "../src/recovery-observability.ts";
 import { host } from "./fixtures/response-replay-host.ts";
 import { readJsonBody } from "./fixtures/wire-decode.ts";
 
@@ -130,13 +131,18 @@ for (const method of methods) for (const transport of transports) {
         else completeWs(socket, "resp_ws_recovered");
       },
     });
+    const labels: Array<string | undefined> = [];
     const output = await createOpenAIApiProvider()[method](model(server.baseUrl), context, {
       apiKey: "recovery-key", transport, sessionId: `recover-${method}-${transport}`, maxRetries: 0,
       responseCheckpointExclude: ["*"], websocketConnectTimeoutMs: 500,
+      onTransport: (label) => { labels.push(label); },
     }).result();
     assert.equal(output.stopReason, "stop", output.errorMessage);
     assert.equal(output.content[0]?.type, "text");
     assert.deepEqual(host.networkRetryCalls, [{ baseMs: 1000, maxMs: 1500 }]);
+    assert.ok(labels.length > 0);
+    assert.ok(labels.every((label) => !label?.includes("/recovery")),
+      `fresh-create retries are not same-response recovery: ${JSON.stringify(labels)}`);
     if (transport === "sse") {
       assert.equal(server.posts.length, 2);
       assert.equal(server.wsFrames.length, 0);
@@ -342,10 +348,12 @@ for (const method of methods) {
         } else writeSse(response, all.slice(3));
       },
     });
+    const labels: Array<string | undefined> = [];
     const output = await createOpenAIApiProvider()[method](model(server.baseUrl), context, {
       apiKey: "recovery-key", transport: "sse", sessionId: `background-${method}`, maxRetries: 0,
       responseCheckpointExclude: ["*"],
       onPayload: (payload: unknown) => ({ ...(payload as Record<string, unknown>), background: true, store: true }),
+      onTransport: (label) => { labels.push(label); },
     }).result();
     assert.equal(output.stopReason, "stop", output.errorMessage);
     assert.equal(output.content.filter((item) => item.type === "text").map((item) => item.text).join(""), "ok");
@@ -354,6 +362,16 @@ for (const method of methods) {
     assert.equal(server.gets.length, 2, "the first empty reattachment is retried once within the same budget");
     assert.equal(host.networkRetryCalls.length, 2);
     assert.deepEqual(host.networkRetryCalls.map((call) => [call.baseMs, call.maxMs]), [[1000, 1500], [2000, 2500]]);
+    assert.equal(labels[0]?.includes("/recovery"), false, "the initial create is ordinary SSE, not recovery");
+    assert.deepEqual(labels.slice(1), ["SSE/recovery", "SSE/recovery"]);
+    const observed = getRecoveryDiagnostics(server.baseUrl, `background-${method}`);
+    assert.equal(observed?.recoveryCount, 2);
+    assert.ok(observed);
+    assert.deepEqual(observed.recoveryEvents.map((event) => [event.label, event.kind, event.cursor, event.attempt]), [
+      ["SSE/recovery", "background-get", 2, 2],
+      ["SSE/recovery", "background-get", 2, 1],
+    ]);
+    assert.ok(observed.recoveryEvents.every((event) => event.error), "the causing transport loss is attached when available");
   });
 }
 
@@ -510,7 +528,10 @@ for (const method of methods) for (const fault of ["gap", "wrong-id", "denied", 
     assert.equal(server.gets.length, fault === "exhaust" ? 3 : fault === "cancel" || fault === "store-false" ? 0 : 1);
     assert.equal(host.networkRetryCalls.length, fault === "cancel" ? 1 : server.gets.length);
     assert.equal(output.stopReason, fault === "duplicate" ? "stop" : fault === "cancel" ? "aborted" : "error");
-    if (fault === "denied") assert.match(output.errorMessage ?? "", /403/);
+    if (fault === "denied") {
+      assert.match(output.errorMessage ?? "", /403/);
+      assert.equal(getRecoveryDiagnostics(server.baseUrl)?.recoveryEvents[0]?.rejectedStatus, 403);
+    }
     assert.equal(output.content[0]?.type === "text" && output.content[0].text, "ok");
   });
 }

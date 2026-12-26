@@ -64,6 +64,7 @@ import {
 import { createNetworkRecoveryBudget, isBackgroundReplayGet, isTransientNetworkError, observeSseNetworkResponse,
   type BridgeNetworkFailure, type NetworkRetryDelayMs } from "./src/network-recovery.ts";
 import { wrapNetworkRecoveryStream, type NetworkRecoveryAttempt } from "./src/recovery-stream.ts";
+import { formatRecoveryDiagnostics } from "./src/recovery-observability.ts";
 
 const PROVIDER = "openai-api-extension";
 // Newer hosts require transcript-normalized tools/system messages; stock has no normalizer.
@@ -1233,6 +1234,7 @@ export default async function (pi: ExtensionAPI, dependencies: {
         `Transport: ${actualTransport}`,
         `Configured transport: ${transport}`,
         `Server: ${baseUrl ?? "not configured"}`,
+        ...(baseUrl ? formatRecoveryDiagnostics(baseUrl, sessionId) : []),
       ];
       if (proxySnapshot.fixedProxy) {
         const { protocol, host } = new URL(proxySnapshot.fixedProxy);

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { IncomingMessage } from "node:http";
 import OpenAI from "openai";
 import { ResponsesWS } from "openai/resources/responses/ws";
 import type { NodeWebSocket } from "openai/internal/ws-adapter-node";
@@ -23,8 +24,9 @@ import { createResponsesHttpFetch, getRequestCompressionEncoding, getWebSocketCo
 import { captureCheckpoint, hashCanonical, planCheckpoint, responseEventOutput, responseOutputItemsCapturable,
   type CheckpointCandidate, type ResponseCheckpoint } from "./response-checkpoints.ts";
 import { replayBackgroundSse } from "./background-replay.ts";
-import { isTransientNetworkError, observeSseNetworkResponse, ResponsesWebSocketCloseError, ResponsesWebSocketTransportError,
+import { isBackgroundReplayGet, isTransientNetworkError, observeSseNetworkResponse, ResponsesWebSocketCloseError, ResponsesWebSocketTransportError,
   type BridgeNetworkFailure } from "./network-recovery.ts";
+import { observeRecoveryEvent, observeRecoveryRejection, observeResponsesRetentionHandshake, resetRecoveryDiagnostics } from "./recovery-observability.ts";
 
 const SOCKET_TTL_MS = 5 * 60 * 1000;
 const ANCHOR_TTL_MS = 10 * 60 * 1000;
@@ -221,6 +223,13 @@ function createConnection(model: Model<"openai-responses">, options: RoutedBridg
     catch (error) { transportCauses.add(error); throw error; }
   };
   ws.socket.once("open", () => compression.recordNegotiated((ws.socket as NodeWebSocket).platformSocket.extensions));
+  const platform = (ws.socket as NodeWebSocket).platformSocket;
+  platform.once("upgrade", (response: IncomingMessage) => {
+    try {
+      observeResponsesRetentionHandshake(model.baseUrl, options.sessionId, "websocket", response.statusCode ?? 101,
+        response.headers["x-responses-retention"], response.headers["x-responses-operation"]);
+    } catch { /* observability must not affect the socket */ }
+  });
   const connection: Connection = { ws, transportCauses, sendStarted: false, busy: true, anchorGeneration: {} };
   // The request iterator drops its error listener on cleanup; the connection must still own late errors.
   ws.on("error", () => closeConnection(key, connection, "socket error"));
@@ -558,9 +567,21 @@ export function createResponsesWebSocketBridge(
   };
   let connectionLimitRetried = false;
   // Compression applies only at the real HTTP send; WS/JSON bridge input stays raw.
-  const fallbackFetch = createResponsesHttpFetch(options.fetch, options.env, options.fixedProxy, options.proxyCa,
+  const httpFetch = createResponsesHttpFetch(options.fetch, options.env, options.fixedProxy, options.proxyCa,
     observer ? (encoding) => report("waiting", directionalTransportLabel("SSE", { upload: encoding })) : undefined, options.beforeNetworkRetry);
   const statusKey = transportKey(model.baseUrl, options.sessionId);
+  const fallbackFetch: typeof globalThis.fetch = async (input, init) => {
+    const response = await httpFetch(input, init);
+    try {
+      const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+      const url = input instanceof Request ? input.url : String(input);
+      if (method === "POST" && URL.parse(url)?.pathname.replace(/\/+$/, "").endsWith("/responses")) {
+        observeResponsesRetentionHandshake(model.baseUrl, options.sessionId, "http", response.status,
+          response.headers.get("x-responses-retention"), response.headers.get("x-responses-operation"));
+      }
+    } catch { /* observability must not affect the response */ }
+    return response;
+  };
   // Both recovery policies bind to effective wire identity, never an unused API key.
   let checkpointKey = statusKey;
   let anchorKey: string | undefined;
@@ -585,6 +606,7 @@ export function createResponsesWebSocketBridge(
   let recoveryProbe = false;
   // Pi may retry fetch within one model request; SSE stays selected until it ends.
   let useSse = false;
+  let backgroundReplayGetAttempts = 0;
   let checkpointProbe: CheckpointProbe | undefined;
   const releaseProbes = () => {
     if (recoveryState) recoveryState.recovering = false;
@@ -687,7 +709,17 @@ export function createResponsesWebSocketBridge(
       replay.enabled = true;
       replay.local = true;
       return replayBackgroundSse(response, wireRequest, fallbackFetch, options.beforeNetworkRetry, replaySignal ?? options.signal, onLoss,
-        (status) => { replay.rejectedStatus = status; });
+        (status, attempt) => {
+          replay.rejectedStatus = status;
+          observeRecoveryRejection(model.baseUrl, options.sessionId, attempt, status);
+        },
+        ({ cursor, attempt, error }) => {
+          report("waiting", "SSE/recovery");
+          void notifyTransport("SSE/recovery");
+          observeRecoveryEvent(model.baseUrl, options.sessionId, {
+            label: "SSE/recovery", transport: "sse", kind: "background-get", cursor, attempt, error,
+          });
+        });
     }
     return observeSseNetworkResponse(response, onLoss);
   };
@@ -762,7 +794,28 @@ export function createResponsesWebSocketBridge(
       const headers = effectiveResponseHeaders(model, options, request.headers);
       request = new Request(request, { headers });
       const responseRequest = request.method === "POST" && new URL(request.url).pathname.replace(/\/+$/, "").endsWith("/responses");
-      if (!responseRequest && !prepared && !coldPrepared) return fallbackFetch(request.clone());
+      const backgroundReplayGet = !responseRequest && isBackgroundReplayGet(request);
+      if (backgroundReplayGet) {
+        backgroundReplayGetAttempts++;
+        const cursorText = new URL(request.url).searchParams.get("starting_after") ?? "";
+        const cursor = /^\d+$/.test(cursorText) && Number.isSafeInteger(Number(cursorText)) ? Number(cursorText) : undefined;
+        const actual = actualTransports.get(statusKey);
+        const originTransport = actual === "sse" ? "sse" : actual?.startsWith("websocket") || options.transport !== "sse" ? "websocket" : "sse";
+        report("waiting", "SSE/recovery");
+        void notifyTransport("SSE/recovery");
+        observeRecoveryEvent(model.baseUrl, options.sessionId, {
+          label: "SSE/recovery", transport: "sse", kind: "background-get",
+          attempt: backgroundReplayGetAttempts, ...(cursor !== undefined ? { cursor } : {}),
+          ...(networkFailure ? { error: networkFailure.error } : {}),
+          originTransport, ...(originTransport === "websocket" ? { fallback: "websocket→sse" as const } : {}),
+        });
+      }
+      if (!responseRequest && !prepared && !coldPrepared) {
+        if (!backgroundReplayGet) return fallbackFetch(request.clone());
+        const response = await fallbackFetch(request.clone());
+        if (!response.ok) observeRecoveryRejection(model.baseUrl, options.sessionId, backgroundReplayGetAttempts, response.status);
+        return response;
+      }
       if (terminalRepairFailure) {
         if (terminalRepairFailure.response && !request.signal.aborted) return terminalRepairFailure.response();
         throw terminalRepairFailure.error;
@@ -1342,6 +1395,7 @@ export function closeResponsesWebSockets(sessionId?: string): void {
     rejectedContinuationKeys.clear();
     checkpointCooldown.clear();
   }
+  resetRecoveryDiagnostics(sessionId);
 }
 
 registerSessionResourceCleanup(closeResponsesWebSockets);

@@ -6,7 +6,8 @@ const encoder = new TextEncoder();
 // One request-local reader feeds the existing Pi parser, including unfinished tool arguments.
 export function replayBackgroundSse(initial: Response, request: Request, send: typeof fetch,
   beforeRetry: (signal: AbortSignal) => Promise<boolean>, caller: AbortSignal | undefined,
-  onLoss: (error: unknown) => void, onRejected: (status: number) => void): Response {
+  onLoss: (error: unknown) => void, onRejected: (status: number, attempt: number) => void,
+  onRecovery?: (info: { cursor: number; attempt: number; error: unknown }) => void): Response {
   const stop = new AbortController();
   const signal = AbortSignal.any([request.signal, stop.signal, ...(caller ? [caller] : [])]);
   async function* frames() {
@@ -14,6 +15,7 @@ export function replayBackgroundSse(initial: Response, request: Request, send: t
     let id: string | undefined;
     let cursor = -1;
     let retained = true;
+    let recoveryAttempt = 0;
     for (;;) {
       let failure: unknown = new ResponsesNetworkEofError();
       try {
@@ -69,6 +71,8 @@ export function replayBackgroundSse(initial: Response, request: Request, send: t
           throw failure;
         }
         signal.throwIfAborted();
+        recoveryAttempt++;
+        try { onRecovery?.({ cursor, attempt: recoveryAttempt, error: failure }); } catch { /* observation never affects replay */ }
         try {
           response = await send(url, { method: "GET", headers, signal, redirect: "error" });
         } catch (error) {
@@ -77,7 +81,7 @@ export function replayBackgroundSse(initial: Response, request: Request, send: t
           continue;
         }
         if (response.status !== 200 || !response.body || !/^text\/event-stream\b/i.test(response.headers.get("content-type") ?? "")) {
-          onRejected(response.status);
+          onRejected(response.status, recoveryAttempt);
           void response.body?.cancel().catch(() => {});
           throw new Error(`Background response retrieval rejected (HTTP ${response.status})`);
         }
