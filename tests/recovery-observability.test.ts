@@ -282,7 +282,7 @@ test("/provider-info renders detailed redacted recovery diagnostics", async (t) 
   assert.match(message, /Actual same-response recovery: 1 event observed/);
   assert.match(message, /Recovery event: SSE\/recovery background-get attempt=2 cursor=7/);
   assert.match(message, /rejectedStatus=503/);
-  assert.match(message, /Foreground replay: not wired/);
+  assert.match(message, /cross-call recovery unavailable/);
   assert.ok(!message.includes(validProof), "opaque proof must never be printed");
   assert.ok(!message.includes("resp_secret"), "response IDs must never be printed");
   assert.ok(!message.includes("provider-info-key"), "API key must never be printed");

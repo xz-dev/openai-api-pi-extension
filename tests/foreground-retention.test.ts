@@ -1,0 +1,247 @@
+// Optional integration: KEEPER_TEST_BINARY and RELAY_TEST_BINARY point at local Go builds.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { connect, createServer as tcpServer, type Server, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { WebSocketServer } from "ws";
+import { createOpenAIApiProvider } from "../index.ts";
+import { formatRecoveryDiagnostics } from "../src/recovery-observability.ts";
+import { closeResponsesWebSockets, createResponsesWebSocketBridge } from "../src/responses-websocket-fetch.ts";
+
+const keeper = process.env.KEEPER_TEST_BINARY;
+const relay = process.env.RELAY_TEST_BINARY;
+const host = "127.0.0.1";
+async function listen(server: Server) {
+  server.listen(0, host);
+  await once(server, "listening");
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  return addr.port;
+}
+
+async function start(t: TestContext, binary: string, upstream: number, extra: Record<string, string>, logs: string[]) {
+  const probe = tcpServer();
+  const port = await listen(probe);
+  await new Promise<void>((done) => probe.close(() => done()));
+  const child = spawn(binary, [], { env: { LISTEN_ADDR: `${host}:${port}`, UPSTREAM_URL: `http://${host}:${upstream}`, ...extra } });
+  const closed = once(child, "close");
+  t.after(async () => { child.kill(); await closed; });
+  for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => {
+    if (logs.length < 80) logs.push(String(chunk).slice(0, 2048));
+  });
+  for (let i = 0; i < 100; i++) {
+    if (await fetch(`http://${host}:${port}/healthz`).then(r => r.ok, () => false)) return port;
+    assert.equal(child.exitCode, null, "fixture exited before readiness");
+    await delay(15);
+  }
+  throw new Error("fixture not ready");
+}
+
+for (const mode of ["untrusted", "store-false", "no-proof", "duplicate-proof", "cancel", "duplicate", "conflict", "gap", "wrong-id", "redirect"] as const) {
+  test(`foreground negotiation and replay: ${mode}`, async (t) => {
+    const baseUrl = "https://gateway.invalid/v1";
+    const old = process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL;
+    process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL = mode === "untrusted" ? `${baseUrl}-other` : baseUrl;
+    t.after(() => {
+      if (old === undefined) delete process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL;
+      else process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL = old;
+      closeResponsesWebSockets();
+    });
+    const ctl = new AbortController();
+    const proof = "A".repeat(43);
+    const event = { type: "response.created", sequence_number: 0, response: { id: "resp_fixture", background: false } };
+    const frame = (data: unknown) => `data: ${JSON.stringify(data)}\n\n`;
+    const calls: string[] = [];
+    const sent: typeof fetch = async (input, init) => {
+      const req = new Request(input, init);
+      const url = new URL(req.url);
+      calls.push(req.method);
+      assert.ok(!req.url.includes(proof) && url.origin === new URL(baseUrl).origin);
+      if (calls.length === 1) {
+        assert.ok(!req.headers.has("x-responses-operation"));
+        assert.equal(req.headers.has("x-responses-retention"), mode !== "untrusted" && mode !== "store-false");
+        const headers = new Headers({ "content-type": "text/event-stream", "x-responses-retention": "v1; grace=300" });
+        if (mode !== "no-proof") headers.append("x-responses-operation", proof);
+        if (mode === "duplicate-proof") headers.append("x-responses-operation", proof);
+        return new Response(frame(event), { headers });
+      }
+      assert.ok(req.headers.get("x-responses-operation") === proof && !req.headers.has("x-responses-retention"));
+      assert.equal(req.redirect, "error");
+      if (mode === "cancel") {
+        assert.equal(url.pathname, "/v1/responses/resp_fixture/cancel");
+        return new Response(null);
+      }
+      assert.equal(url.search, "?stream=true&starting_after=0");
+      if (mode === "redirect") return new Response(null, { status: 302, headers: { location: "https://wrong.invalid/" } });
+      const tail = { type: "response.completed", sequence_number: mode === "gap" ? 2 : 1,
+        response: { id: mode === "wrong-id" ? "resp_other" : event.response.id, status: "completed" } };
+      return new Response(frame({ type: "keepalive" }) + frame(mode === "conflict" ? { ...event, extra: true } : event) + frame(tail),
+        { headers: { "content-type": "text/event-stream" } });
+    };
+    const bridge = createResponsesWebSocketBridge({ id: "fixture", provider: "openai-api-extension", api: "openai-responses", baseUrl } as never, {
+      apiKey: "fixture-key", transport: "sse", signal: ctl.signal, fetch: sent,
+      foregroundReplay: { enabled: false, requested: false, reason: "host_unsupported", configuredTransport: "sse" },
+      beforeNetworkRetry: async () => {
+        if (mode === "cancel") ctl.abort();
+        return true;
+      },
+    });
+    const response = await bridge.fetch(`${baseUrl}/responses`, { method: "POST", body: JSON.stringify({ stream: true, store: mode !== "store-false" }) });
+    if (["untrusted", "store-false", "no-proof", "duplicate-proof"].includes(mode)) {
+      await response.text();
+      assert.deepEqual(calls, ["POST"]);
+    } else {
+      assert.ok(!response.headers.has("x-responses-operation"));
+      if (mode === "duplicate") {
+        const output = await response.text();
+        assert.equal(output.match(/response.created/g)?.length, 1);
+        assert.equal(output.match(/response.completed/g)?.length, 1);
+      } else {
+        await assert.rejects(response.text(), /abort|Conflicting|gap|changed|rejected/i);
+      }
+      assert.deepEqual(calls, ["POST", mode === "cancel" ? "POST" : "GET"]);
+    }
+    assert.ok(!formatRecoveryDiagnostics(baseUrl).join("\n").includes(proof));
+  });
+}
+
+for (const method of ["stream", "streamSimple"] as const) for (const transport of ["sse", "auto", "websocket"] as const) {
+  test(`${method}/${transport}: cut event 43 between Pi and the real relay + Keeper`, { skip: !keeper || !relay, timeout: 15000 }, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "retention-integration-"));
+    const logs: string[] = [];
+    let creates = 0, upgrades = 0, checks = 0, cuts = 0, gets = 0;
+    const prefix = Promise.withResolvers<void>();
+    const attached = Promise.withResolvers<void>();
+    const short = "a".repeat(41);
+    const suffix = "suffix".repeat(128);
+    const produce = async (send: (event: unknown) => void) => {
+      creates++;
+      const id = "resp_fixture";
+      const item = { id: "msg_a", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: short + suffix, annotations: [] }] };
+      send({ type: "response.created", response: { id, status: "in_progress", output: [] } });
+      send({ type: "response.output_item.added", output_index: 0, item: { ...item, content: [] } });
+      const delta = (value: string) => send({ type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: value });
+      for (const char of short) delta(char);
+      await prefix.promise;
+      delta(suffix);
+      await attached.promise;
+      send({ type: "response.output_item.done", output_index: 0, item });
+      send({ type: "response.completed", response: { id, status: "completed", output: [item], usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 } } });
+    };
+    const checkHeaders = (headers: Record<string, unknown>) => {
+      assert.ok(!headers["x-responses-operation"] && !headers["x-responses-retention"], "private negotiation reached provider");
+    };
+    const upstream = createServer(async (req, res) => {
+      checkHeaders(req.headers);
+      if (req.url?.startsWith("/v1/sub2api/billing")) {
+        checks++;
+        res.end("{}");
+        return;
+      }
+      assert.equal(req.method, "POST");
+      req.resume();
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      await produce(event => res.write(`data: ${JSON.stringify(event)}\n\n`));
+      res.end();
+    });
+    const ws = new WebSocketServer({ server: upstream });
+    ws.on("connection", (socket, req) => {
+      checkHeaders(req.headers);
+      upgrades++;
+      socket.on("message", raw => {
+        assert.equal(JSON.parse(String(raw)).type, "response.create");
+        void produce(event => socket.send(JSON.stringify(event)));
+      });
+    });
+    const up = await listen(upstream);
+    t.after(() => {
+      prefix.resolve(); attached.resolve();
+      for (const socket of ws.clients) socket.terminate();
+      ws.close(); upstream.closeAllConnections(); upstream.close();
+    });
+    const keep = await start(t, keeper!, up, { STORE_DIR: dir, FOREGROUND_RETENTION: "true" }, logs);
+    const edge = await start(t, relay!, keep, { WS_PING_INTERVAL: "15s" }, logs);
+    let cut = false;
+    const sockets = new Set<Socket>();
+    const fault = tcpServer(client => {
+      const remote = connect(edge, host);
+      for (const socket of [client, remote]) {
+        sockets.add(socket);
+        socket.on("error", () => socket.destroy());
+        socket.on("close", () => sockets.delete(socket));
+      }
+      client.pipe(remote);
+      client.on("close", () => remote.destroy());
+      remote.on("end", () => client.end());
+      remote.on("data", data => {
+        if (!cut) { client.write(data); return; }
+        cut = false;
+        cuts++;
+        client.end(data.subarray(0, Math.max(1, Math.floor(data.length / 2))));
+        remote.destroy();
+      });
+    });
+    const baseUrl = `http://${host}:${await listen(fault)}/v1`;
+    const old = process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL;
+    process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL = baseUrl;
+    t.after(async () => {
+      if (old === undefined) delete process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL;
+      else process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL = old;
+      closeResponsesWebSockets();
+      for (const socket of sockets) socket.destroy();
+      fault.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+    let proof = "";
+    const send: typeof fetch = async (input, init) => {
+      const request = new Request(input, init);
+      if (request.method === "GET") {
+        gets++;
+        const url = new URL(request.url);
+        assert.equal(url.origin, new URL(baseUrl).origin);
+        assert.equal(url.search, "?stream=true&starting_after=42");
+        assert.equal(request.redirect, "error");
+        proof = request.headers.get("x-responses-operation") ?? "";
+        assert.ok(proof.length === 43 && !request.url.includes(proof));
+      }
+      const res = await fetch(request);
+      if (request.method === "GET") attached.resolve();
+      return res;
+    };
+    const model = { id: "fixture", name: "Fixture", provider: "openai-api-extension", api: "openai-responses" as const,
+      baseUrl, reasoning: false, input: ["text"] as ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 64000, maxTokens: 1024 };
+    const labels: string[] = [];
+    const source = createOpenAIApiProvider()[method](model, { messages: [{ role: "user", content: "test", timestamp: 1 }] }, {
+      apiKey: "fixture-key", transport, fetch: send, sessionId: "fixture", maxRetries: 0, signal: AbortSignal.timeout(11000),
+      onPayload: (payload: any) => ({ ...payload, store: true }),
+      onTransport: label => { if (label) labels.push(label); },
+    });
+    let visible = "", terminals = 0;
+    for await (const event of source) {
+      if (event.type === "text_delta") {
+        visible += event.delta;
+        if (visible === short) { cut = true; prefix.resolve(); }
+      }
+      if (event.type === "done") terminals++;
+    }
+    const output = await source.result();
+    assert.deepEqual([creates, upgrades, cuts], [1, transport === "sse" ? 0 : 1, 1]);
+    if (transport === "websocket") {
+      assert.deepEqual([gets, checks, terminals, output.stopReason], [0, 0, 0, "error"]);
+      assert.ok(!labels.includes("SSE/recovery"));
+      return;
+    }
+    assert.deepEqual([gets, checks, terminals, output.stopReason, output.usage.totalTokens], [1, 1, 1, "stop", 5]);
+    assert.ok(visible === short + suffix, "duplicate or missing visible text");
+    assert.equal(labels.filter(l => l === "SSE/recovery").length, 1);
+    const diagnostics = formatRecoveryDiagnostics(baseUrl, "fixture").join("\n");
+    assert.match(diagnostics, /SSE\/recovery foreground-get attempt=1 cursor=42/);
+    assert.ok(![diagnostics, ...logs].some(s => s.includes(proof) || s.includes("fixture-key")), "diagnostic leak");
+  });
+}

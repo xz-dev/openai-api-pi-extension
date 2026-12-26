@@ -958,7 +958,8 @@ export function createOpenAIApiProvider(
       // The bridge owns transport and ancestry, including explicit SSE without opening WS.
       const owned = bridgeOptions(model, context, options, ancestry);
       const replay = replayOwnership(owned.transport);
-      const bridge = createResponsesWebSocketBridge(model, { ...owned, beforeNetworkRetry: (signal) => budget.beforeRetry(signal),
+      const bridge = createResponsesWebSocketBridge(model, { ...owned, foregroundReplay: replay,
+        beforeNetworkRetry: (signal) => budget.beforeRetry(signal),
         ...(!replaySupported && owned.transport === "sse" ? { localReplay: replay } : {}) });
       let latestReplay: { failure?: BridgeNetworkFailure } | undefined;
       const fetchWithRecoveryOwnership = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {

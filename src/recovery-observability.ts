@@ -10,7 +10,7 @@ export type RetentionObservation = {
   status: number;
   observedAt: number;
   /** Coarse display state: unknown is represented by the absence of an observation. */
-  state: "absent" | "malformed" | "unconfirmed" | "observed";
+  state: "absent" | "malformed" | "unconfirmed" | "observed" | "negotiated";
   retention: HeaderFieldState;
   operation: HeaderFieldState;
   graceSeconds?: 300;
@@ -21,7 +21,7 @@ export type RetentionObservation = {
 export type RecoveryEvent = {
   label: "SSE/recovery" | "WS/recovery";
   transport: "sse" | "websocket";
-  kind: "background-get" | "websocket-resume";
+  kind: "background-get" | "foreground-get" | "websocket-resume";
   observedAt: number;
   attempt?: number;
   cursor?: number;
@@ -148,11 +148,7 @@ function operationField(value: string | readonly string[] | null | undefined): {
   return { state: "malformed", detail };
 }
 
-/**
- * Records response-side handshake fields for an initial create. The plugin does not
- * send the v1 offer yet, so even a valid pair is an observed gateway capability,
- * never a negotiated proof of working retention or authorization to replay.
- */
+/** Only return a proof to the requesting invocation, never to the diagnostics state. */
 export function observeResponsesRetentionHandshake(
   baseUrl: string,
   sessionId: string | undefined,
@@ -160,14 +156,15 @@ export function observeResponsesRetentionHandshake(
   status: number,
   retentionHeader: string | readonly string[] | null | undefined,
   operationHeader: string | readonly string[] | null | undefined,
-): void {
+  offered = false,
+): string | undefined {
   if ((source === "http" && status !== 200) || (source === "websocket" && status !== 101)) return;
   const retention = retentionField(retentionHeader);
   const operation = operationField(operationHeader);
   let state: RetentionObservation["state"];
   if (retention.state === "absent" && operation.state === "absent") state = "absent";
   else if (retention.state === "malformed") state = "malformed";
-  else if (retention.state === "valid" && operation.state === "valid") state = "observed";
+  else if (retention.state === "valid" && operation.state === "valid") state = offered ? "negotiated" : "observed";
   else state = "unconfirmed";
   const current = stateFor(baseUrl, sessionId);
   current.retention[source] = {
@@ -180,6 +177,7 @@ export function observeResponsesRetentionHandshake(
     ...(retention.graceSeconds !== undefined ? { graceSeconds: retention.graceSeconds } : {}),
     ...(operation.detail !== undefined ? { operationDetail: operation.detail } : {}),
   };
+  if (state === "negotiated") return singleField(operationHeader).value;
 }
 
 export function observeRecoveryEvent(
@@ -209,7 +207,7 @@ export function observeRecoveryRejection(
 ): void {
   if (!Number.isInteger(status) || status < 100 || status > 599) return;
   const event = stateFor(baseUrl, sessionId).recoveryEvents
-    .find((entry) => entry.kind === "background-get" && entry.attempt === attempt && entry.rejectedStatus === undefined);
+    .find((entry) => entry.attempt === attempt && entry.rejectedStatus === undefined);
   if (event) event.rejectedStatus = status;
 }
 
@@ -252,6 +250,7 @@ function formatRetention(observation: RetentionObservation | undefined): string 
     return `unconfirmed: ${fieldState("retention", observation.retention)}, `
       + `${fieldState("operation proof", observation.operation, observation.operationDetail)} (${where}, ${at})`;
   }
+  if (observation.state === "negotiated") return `negotiated v1 grace=300s (${where}, ${at})`;
   return `observed v1 grace=${observation.graceSeconds}s with one shape-valid operation proof; `
     + `not negotiated by this plugin and not proof of replay health (${where}, ${at})`;
 }
@@ -281,6 +280,6 @@ export function formatRecoveryDiagnostics(baseUrl: string, sessionId?: string): 
     lines.push(`Actual same-response recovery: ${current.recoveryCount} event${current.recoveryCount === 1 ? "" : "s"} observed`);
     for (const event of current.recoveryEvents.slice(0, 3)) lines.push(`Recovery event: ${formatEvent(event)}`);
   }
-  lines.push("Foreground replay: not wired; the plugin sends no retention offer and a handshake observation is not replay authorization");
+  lines.push("Foreground replay: same invocation only; cross-call recovery unavailable without verified retry ownership");
   return lines;
 }

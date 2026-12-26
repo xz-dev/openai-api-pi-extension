@@ -223,15 +223,21 @@ status, origin and fallback when those facts exist. Diagnostics are reset with t
 existing session socket lifecycle and never retain response IDs, credentials, or
 opaque operation proofs.
 
-The future foreground-replay handshake contract is observational only here. An
+Foreground retention defaults off. Set `OPENAI_API_EXTENSION_RETENTION_BASE_URL`
+to the exact trusted provider base URL (including the API path) to opt in. Only
+HTTPS and literal loopback HTTP are eligible. Clear the variable to disable new
+offers. For compatible streaming SSE and auto-mode requests, an
 initial create offer is `X-Responses-Retention: v1` and carries no operation
 proof. A confirming HTTP 200 or WS 101 carries exactly
 `X-Responses-Retention: v1; grace=300` plus one opaque `X-Responses-Operation`
 proof (32 random bytes, base64url without padding, 43 characters). Missing or
 duplicate fields, malformed proof, or an early unaccompanied HTTP 200 are
-unconfirmed. This plugin does not yet send the offer, does not treat an observed
-pair as negotiated or as proof of replay health, and does not authorize or wire
-foreground replay. That enablement is separate future work.
+unconfirmed. Strict WS, `store:false` and explicit background mode do not opt in.
+After a confirmed create and a complete response ID and cursor, a transient loss
+can resume inside the current invocation via a same-origin GET. This uses the
+existing retry budget. A WS-origin GET is `SSE/recovery`. Cancellation requests
+an authenticated stop; an unknown ID is not evidence of expiration. A new Pi
+invocation cannot claim a previous turn from a session ID or matching prompt.
 
 ## Request compression
 

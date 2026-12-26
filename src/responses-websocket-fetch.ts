@@ -53,6 +53,7 @@ type Continuation = {
   expiresAt?: number;
 };
 type Connection = {
+  operationProof?: string;
   ws: ResponsesWS;
   transportCauses: Set<unknown>;
   sendStarted: boolean;
@@ -106,6 +107,7 @@ type BridgeOptions = Pick<
   // The provider-level recovery loop owns retry/fallback generation attempts.
   networkRecoveryOwner?: "plugin";
   localReplay?: ResponseReplayOwnership;
+  foregroundReplay?: ResponseReplayOwnership;
   beforeNetworkRetry?: (signal?: AbortSignal) => Promise<boolean>;
 };
 
@@ -137,6 +139,16 @@ type CheckpointProbe = { state: CheckpointCooldownState; attempted: boolean; fai
 // Independent checkpoint/transport progression; state objects preserve probe ownership.
 const checkpointCooldown = new Map<string, CheckpointCooldownState>();
 
+function mayOfferRetention(model: Model<"openai-responses">, request: Request, body: RequestBody, options: BridgeOptions): boolean {
+  const configured = process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL?.trim().replace(/\/+$/, "");
+  if (!configured || configured !== model.baseUrl.replace(/\/+$/, "") || model.provider !== "openai-api-extension"
+    || !options.foregroundReplay || !options.beforeNetworkRetry || (options.transport !== "sse" && options.transport !== "auto")
+    || body.stream !== true || body.background === true || body.store === false || !request.headers.has("authorization")) return false;
+  const endpoint = new URL(request.url);
+  return endpoint.href === `${configured}/responses` && !endpoint.username && !endpoint.password &&
+    (endpoint.protocol === "https:" || (endpoint.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(endpoint.hostname)));
+}
+
 function transportKey(baseUrl: string, sessionId?: string): string {
   return `${baseUrl}\0${sessionId ?? ""}`;
 }
@@ -152,6 +164,8 @@ function effectiveResponseHeaders(model: Model<"openai-responses">, options: Bri
   else if (supplied.has("cf-aig-authorization")) headers.delete("authorization");
   else if (!headers.has("authorization") && !headers.has("cf-aig-authorization") && options.apiKey) headers.set("authorization", `Bearer ${options.apiKey}`);
   if (supplied.has("cf-aig-authorization")) headers.set("cf-aig-authorization", supplied.get("cf-aig-authorization")!);
+  headers.delete("x-responses-operation");
+  headers.delete("x-responses-retention");
   return headers;
 }
 
@@ -226,8 +240,8 @@ function createConnection(model: Model<"openai-responses">, options: RoutedBridg
   const platform = (ws.socket as NodeWebSocket).platformSocket;
   platform.once("upgrade", (response: IncomingMessage) => {
     try {
-      observeResponsesRetentionHandshake(model.baseUrl, options.sessionId, "websocket", response.statusCode ?? 101,
-        response.headers["x-responses-retention"], response.headers["x-responses-operation"]);
+      connection.operationProof = observeResponsesRetentionHandshake(model.baseUrl, options.sessionId, "websocket", response.statusCode ?? 0,
+        response.headers["x-responses-retention"], response.headers["x-responses-operation"], headers.get("x-responses-retention") === "v1");
     } catch { /* observability must not affect the socket */ }
   });
   const connection: Connection = { ws, transportCauses, sendStarted: false, busy: true, anchorGeneration: {} };
@@ -243,7 +257,7 @@ function acquire(
   compression: CompressionPolicy,
   forceFresh = false,
 ): Pick<Pending, "connection" | "key" | "keep"> {
-  const key = connectionKey(model, options, headers);
+  const key = headers.has("x-responses-retention") ? undefined : connectionKey(model, options, headers);
   const existing = key ? connections.get(key) : undefined;
   if (!forceFresh && existing && !existing.busy && existing.ws.socket.readyState === 1) {
     if (existing.timer) clearTimeout(existing.timer);
@@ -567,21 +581,9 @@ export function createResponsesWebSocketBridge(
   };
   let connectionLimitRetried = false;
   // Compression applies only at the real HTTP send; WS/JSON bridge input stays raw.
-  const httpFetch = createResponsesHttpFetch(options.fetch, options.env, options.fixedProxy, options.proxyCa,
+  const fallbackFetch = createResponsesHttpFetch(options.fetch, options.env, options.fixedProxy, options.proxyCa,
     observer ? (encoding) => report("waiting", directionalTransportLabel("SSE", { upload: encoding })) : undefined, options.beforeNetworkRetry);
   const statusKey = transportKey(model.baseUrl, options.sessionId);
-  const fallbackFetch: typeof globalThis.fetch = async (input, init) => {
-    const response = await httpFetch(input, init);
-    try {
-      const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
-      const url = input instanceof Request ? input.url : String(input);
-      if (method === "POST" && URL.parse(url)?.pathname.replace(/\/+$/, "").endsWith("/responses")) {
-        observeResponsesRetentionHandshake(model.baseUrl, options.sessionId, "http", response.status,
-          response.headers.get("x-responses-retention"), response.headers.get("x-responses-operation"));
-      }
-    } catch { /* observability must not affect the response */ }
-    return response;
-  };
   // Both recovery policies bind to effective wire identity, never an unused API key.
   let checkpointKey = statusKey;
   let anchorKey: string | undefined;
@@ -667,6 +669,31 @@ export function createResponsesWebSocketBridge(
     networkFailure = { error, transport, sendStarted, phase, referenceRepairAttempted };
   };
 
+  const recoverStream = (response: Response, request: Request, replay: ResponseReplayOwnership, signal?: AbortSignal,
+    proof?: string, origin: "sse" | "websocket" = "sse") => {
+    replay.enabled = true;
+    replay.local = true;
+    return replayBackgroundSse(response, request, fallbackFetch, options.beforeNetworkRetry!, signal,
+      error => markNetworkFailure(error, "sse", true, "stream"),
+      (status, attempt) => {
+        replay.rejectedStatus = status;
+        observeRecoveryRejection(model.baseUrl, options.sessionId, attempt, status);
+      },
+      ({ cursor, attempt, error }) => {
+        if (proof && pending) {
+          pending.networkFailure = undefined;
+          pending.streamError = undefined;
+        }
+        actualTransports.set(statusKey, "sse");
+        report("waiting", "SSE/recovery");
+        void notifyTransport("SSE/recovery");
+        observeRecoveryEvent(model.baseUrl, options.sessionId, {
+          label: "SSE/recovery", transport: "sse", kind: proof ? "foreground-get" : "background-get", cursor, attempt, error,
+          originTransport: origin, ...(origin === "websocket" ? { fallback: "websocket→sse" as const } : {}),
+        });
+      }, proof);
+  };
+
   // SSE is a hard checkpoint gate: drop the policy-owned store:true (a hook's
   // explicit store:false and a caller parent pass through unchanged).
   const sseFetch = async (fallbackRequest: Request, input?: RequestInfo | URL, init?: RequestInit) => {
@@ -680,19 +707,21 @@ export function createResponsesWebSocketBridge(
       throw error;
     }
     if (options.checkpoints?.enabled === true && body.store === true) delete body.store;
-    const wireRequest = new Request(fallbackRequest, { body: JSON.stringify(body) });
+    const offered = mayOfferRetention(model, fallbackRequest, body, options);
+    const wireRequest = new Request(fallbackRequest, { body: JSON.stringify(body), ...(offered ? { redirect: "error" } : {}) });
+    if (offered) wireRequest.headers.set("X-Responses-Retention", "v1");
     if (!options.fetch) negotiateSseResponse(wireRequest);
     // Preserve the SDK's URL/init send shape for caller fetch and shared compression.
     const replay = body.background === true && body.stream === true && (body.store === true || body.store === undefined)
       ? options.localReplay : undefined;
-    const replaySignal = replay && options.timeoutMs && options.timeoutMs > 0
+    const replaySignal = (replay || offered) && options.timeoutMs && options.timeoutMs > 0
       ? AbortSignal.any([wireRequest.signal, AbortSignal.timeout(options.timeoutMs), ...(options.signal ? [options.signal] : [])])
       : undefined;
     let response: Response;
     try {
       response = input === undefined ? await fallbackFetch(wireRequest, replaySignal ? { signal: replaySignal } : undefined)
         : await fallbackFetch(input, { ...init, headers: wireRequest.headers, body: JSON.stringify(body),
-          ...(replaySignal ? { signal: replaySignal } : {}) });
+          ...(offered ? { redirect: "error" } : {}), ...(replaySignal ? { signal: replaySignal } : {}) });
     } catch (error) {
       if (!replaySignal?.aborted) markNetworkFailure(error, "sse", true, "before_response");
       throw error;
@@ -704,22 +733,12 @@ export function createResponsesWebSocketBridge(
     if (response.ok) report("waiting output", transport);
     await notifyTransport(transport);
     const onLoss = (error: unknown) => markNetworkFailure(error, "sse", true, "stream");
-    if (replay && options.beforeNetworkRetry && response.status === 200 && response.body
+    const proof = observeResponsesRetentionHandshake(model.baseUrl, options.sessionId, "http", response.status,
+      response.headers.get("x-responses-retention"), response.headers.get("x-responses-operation"), offered && !response.redirected);
+    const owner = proof ? options.foregroundReplay : replay;
+    if (owner && options.beforeNetworkRetry && response.status === 200 && response.body
       && !response.redirected && /^text\/event-stream\b/i.test(response.headers.get("content-type") ?? "")) {
-      replay.enabled = true;
-      replay.local = true;
-      return replayBackgroundSse(response, wireRequest, fallbackFetch, options.beforeNetworkRetry, replaySignal ?? options.signal, onLoss,
-        (status, attempt) => {
-          replay.rejectedStatus = status;
-          observeRecoveryRejection(model.baseUrl, options.sessionId, attempt, status);
-        },
-        ({ cursor, attempt, error }) => {
-          report("waiting", "SSE/recovery");
-          void notifyTransport("SSE/recovery");
-          observeRecoveryEvent(model.baseUrl, options.sessionId, {
-            label: "SSE/recovery", transport: "sse", kind: "background-get", cursor, attempt, error,
-          });
-        });
+      return recoverStream(response, wireRequest, owner, replaySignal ?? options.signal, proof);
     }
     return observeSseNetworkResponse(response, onLoss);
   };
@@ -934,7 +953,9 @@ export function createResponsesWebSocketBridge(
           }
           const compression = await getWebSocketCompressionPolicy(socketUrl.toString(), compressionHeaders);
           // Resolve policy before entering the synchronous connection-pool critical section.
-          const acquired = acquire(model, options, request.headers, compression, recoveryState !== undefined || connectionLimitRetried);
+          const handshake = new Headers(request.headers);
+          if (mayOfferRetention(model, request, requestBody, options)) handshake.set("X-Responses-Retention", "v1");
+          const acquired = acquire(model, options, handshake, compression, recoveryState !== undefined || connectionLimitRetried);
           const iterator = acquired.connection.ws.stream();
           pending = {
             ...acquired,
@@ -1045,7 +1066,13 @@ export function createResponsesWebSocketBridge(
             // The first-frame abort listener is gone. Do not gate stream handoff on UI work.
             void notifyTransport(transport);
             request.signal.throwIfAborted();
-            return streamResponse(pending, first, request.signal);
+            const response = streamResponse(pending, first, request.signal);
+            const proof = acquired.connection.operationProof;
+            delete acquired.connection.operationProof;
+            if (proof && options.foregroundReplay && body.store !== false && body.background !== true) {
+              return recoverStream(response, fallbackRequest, options.foregroundReplay, options.signal, proof, "websocket");
+            }
+            return response;
           } catch (error) {
             // ResponsesWS queues send() until OPEN: a failed handshake never
             // transmitted the frame, so auto may still fall back to SSE.
