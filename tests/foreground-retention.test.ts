@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { connect, createServer as tcpServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocketServer } from "ws";
@@ -176,7 +177,9 @@ for (const mode of ["drain", "cancel", "keeper-off"] as const) {
       return response;
     };
     const provider = createOpenAIApiProvider();
-    const startTurn = (signal: AbortSignal) => provider.streamSimple({
+    const oldClient = process.env.RETENTION_TEST_OLD_CLIENT;
+    const prior = oldClient ? (await import(pathToFileURL(oldClient).href)).createOpenAIApiProvider() : undefined;
+    const startTurn = (signal: AbortSignal, client = provider) => client.streamSimple({
       id: "fixture", name: "Fixture", provider: "openai-api-extension", api: "openai-responses", baseUrl,
       reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 64000, maxTokens: 1024,
     }, { messages: [{ role: "user", content: "fixture", timestamp: 1 }] }, {
@@ -189,6 +192,10 @@ for (const mode of ["drain", "cancel", "keeper-off"] as const) {
     for await (const event of first) {
       if (event.type !== "text_delta" || switched) continue;
       switched = true;
+      if (prior) {
+        const legacy = await startTurn(AbortSignal.timeout(3000), prior).result();
+        assert.equal(legacy.stopReason, "stop");
+      }
       delete process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL;
       const ordinary = await startTurn(AbortSignal.timeout(3000)).result();
       assert.equal(ordinary.stopReason, "stop");
@@ -201,8 +208,11 @@ for (const mode of ["drain", "cancel", "keeper-off"] as const) {
       assert.equal(await cancelled.promise, 200);
       await stopped.promise;
     }
-    assert.deepEqual(negotiations, [[true, mode !== "keeper-off"], [false, false]]);
-    assert.deepEqual([creates, checks, gets], [2, mode === "cancel" ? 1 : 0, 0]);
+    const count = prior ? 3 : 2;
+    assert.equal(negotiations.length, count);
+    assert.deepEqual(negotiations[0], [true, mode !== "keeper-off"]);
+    for (const next of negotiations.slice(1)) assert.deepEqual(next, [false, false]);
+    assert.deepEqual([creates, checks, gets], [count, mode === "cancel" ? 1 : 0, 0]);
   });
 }
 
