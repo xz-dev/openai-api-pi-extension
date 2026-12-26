@@ -1105,21 +1105,13 @@ export function createOpenAIApiProvider(
       };
       const publishCatalog = async (persist: ModelsStoreEntry, update: () => void) => {
         const generation = refreshGeneration;
-        let changed = false;
         const published = await context.publish({ persist, update: () => {
           if (generation !== refreshGeneration || context.signal.aborted) return;
-          if (stillCurrent()) update();
-          else changed = true;
+          // Pi has already written this scoped entry. A rollback could overwrite another registry's newer result.
+          requireCurrent();
+          update();
         } });
-        if (published === false || generation !== refreshGeneration || context.signal.aborted) return false;
-        if (changed) {
-          // Pi writes before update(). Restore the original entry through the same generation fence.
-          models = [];
-          catalogStatus.delete(provider);
-          await context.publish({ persist: context.stored ?? null, update: () => {} });
-          throw new Error("Local model metadata changed during refresh");
-        }
-        return true;
+        return published !== false && generation === refreshGeneration && !context.signal.aborted;
       };
       if (validatedLogin?.scope !== scope) validatedLogin = undefined;
       if (validatedLogin) {

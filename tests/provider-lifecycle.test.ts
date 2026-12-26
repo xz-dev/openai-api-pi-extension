@@ -943,12 +943,12 @@ for (const { label, yaml, reason } of [
   });
 }
 
-test("a queued Pi store write cannot expose stale rows after a rule change or a restart", { timeout: 10000 }, async (t) => {
+for (const concurrent of [true, false]) test(`queued Pi write: no stale restore or blind rollback (concurrent registry: ${concurrent})`, { timeout: 10000 }, async (t) => {
   metadataEnv('include_models: ["a"]');
   const tags: (string | undefined)[] = [];
   const server = await listen(createServer((req, res) => {
     tags.push(req.headers["if-none-match"]);
-    res.writeHead(200, { etag: '"stable"' }).end(JSON.stringify({ models: [{ slug: "a" }, { slug: "b" }] }));
+    res.writeHead(200, { etag: `"v${tags.length}"` }).end(JSON.stringify({ models: [{ slug: "a" }, { slug: "b" }] }));
   }));
   t.after(server.close);
   const credentials = new InMemoryCredentialStore();
@@ -966,13 +966,17 @@ test("a queued Pi store write cannot expose stale rows after a rule change or a 
   await open().refresh({ force: true });
   const saved = await modelsStore.read(PROVIDER);
   assert.deepEqual(saved?.models.map(m => m.id), ["b"]);
-  assert.equal(saved?.etag, '"stable"');
+  assert.equal(saved?.etag, '"v1"');
   writeFileSync(configFile, 'include_models: ["a"]');
   const write = modelsStore.write.bind(modelsStore);
   modelsStore.write = async (...args) => {
     queued.resolve();
     await release.promise;
     await write(...args);
+    if (concurrent && args[1].etag === '"v2"') {
+      assert.equal((await open().refresh({ force: true })).errors.size, 0);
+      assert.equal((await modelsStore.read(PROVIDER))?.etag, '"v3"');
+    }
   };
   const before = open();
   const pending = before.refresh({ force: true });
@@ -981,13 +985,19 @@ test("a queued Pi store write cannot expose stale rows after a rule change or a 
   release.resolve();
   assert.match((await pending).errors.get(PROVIDER)?.message ?? "", /metadata changed/);
   assert.equal(before.getModel(PROVIDER, "a"), undefined);
-  assert.deepEqual(await modelsStore.read(PROVIDER), saved, "retain B's rows, validator and original validation time");
   const next = open();
   await next.refresh({ allowNetwork: false });
   assert.equal(next.getModel(PROVIDER, "a"), undefined);
-  assert.ok(next.getModel(PROVIDER, "b"));
+  if (concurrent) {
+    assert.equal((await modelsStore.read(PROVIDER))?.etag, '"v3"');
+    assert.ok(next.getModel(PROVIDER, "b"));
+  } else {
+    // Pi has no conditional store write. An incompatible last write must become a cold miss.
+    assert.equal(next.getModel(PROVIDER, "b"), undefined);
+  }
   assert.equal((await next.refresh({ force: true })).errors.size, 0);
-  assert.deepEqual(tags, [undefined, undefined, '"stable"']);
+  assert.ok(next.getModel(PROVIDER, "b"));
+  assert.deepEqual(tags, concurrent ? [undefined, undefined, undefined, '"v3"'] : [undefined, undefined, undefined]);
 });
 
 test("a proxy change on disk cannot label the running proxy's rows for the next provider", async (t) => {
