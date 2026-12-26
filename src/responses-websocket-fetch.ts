@@ -15,18 +15,19 @@ import {
   registerSessionResourceCleanup,
   type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
-import { permitsFullHistory, recordResponseAncestry, responseHeaders, type ResponseAncestryState } from "./checkpoint-adapter.ts";
+import { permitsFullHistory, recordResponseAncestry, responseHeaders, sharedCheckpointEndpoint, type ResponseAncestryState } from "./checkpoint-adapter.ts";
+import { captureSharedCheckpoint, planSharedCheckpoint } from "./shared-checkpoints.ts";
 import { createRequestProgress, formatRequestPhase, type RequestPhaseObserver } from "pi-extension-utils/transport/progress";
 import { createWebSocketProxyAgent, resolveEnvironmentProxy } from "pi-extension-utils/transport";
 import { createResponsesHttpFetch, getRequestCompressionEncoding, getWebSocketCompressionEncoding,
   getWebSocketCompressionPolicy, negotiateSseResponse, directionalTransportLabel } from "./request-compression.ts";
 
-import { captureCheckpoint, hashCanonical, planCheckpoint, responseEventOutput, responseOutputItemsCapturable,
+import { canonicalJson, captureCheckpoint, hashCanonical, planCheckpoint, responseEventOutput, responseOutputItemsCapturable,
   type CheckpointCandidate, type ResponseCheckpoint } from "./response-checkpoints.ts";
 import { replayBackgroundSse } from "./background-replay.ts";
 import { isBackgroundReplayGet, isTransientNetworkError, observeSseNetworkResponse, ResponsesWebSocketCloseError, ResponsesWebSocketTransportError,
   type BridgeNetworkFailure } from "./network-recovery.ts";
-import { observeRecoveryEvent, observeRecoveryRejection, observeResponsesRetentionHandshake, observeRetentionOffer,
+import { observeHistorySelection, observeRecoveryEvent, observeRecoveryRejection, observeResponsesRetentionHandshake, observeRetentionOffer,
   resetRecoveryDiagnostics, type RetentionOffer } from "./recovery-observability.ts";
 
 const SOCKET_TTL_MS = 5 * 60 * 1000;
@@ -99,6 +100,7 @@ type BridgeOptions = Pick<
   checkpoints?: {
     enabled: boolean;
     candidate?: CheckpointCandidate;
+    shared?: { endpoint: string; eligible: boolean; permitsModel(id: string): boolean; candidates: (CheckpointCandidate & { distance: number })[] };
     encodeOutput(output: AssistantMessage): Promise<unknown[]>;
   };
   // Optional public host capability; stock Pi need not expose it.
@@ -335,6 +337,36 @@ function isMissingPreviousResponseError(error: unknown): boolean {
   return detail?.code === "previous_response_not_found" && detail.type === "invalid_request_error";
 }
 
+// A typed missing-parent rejection must not also describe a started response or another field.
+function rejectedHistoryParent(error: unknown): boolean {
+  if (!isMissingPreviousResponseError(error) || !isCheckpointReferenceFailure(error)) return false;
+  const frame = (error as { error: Record<string, unknown> }).error;
+  if (frame.response != null || frame.response_id != null || frame.type === "response.failed") return false;
+  return [frame, frame.error as Record<string, unknown>].every((part) =>
+    (part.param == null || part.param === "previous_response_id") && (part.status == null || part.status === 400));
+}
+
+async function rejectedHttpParent(response: Response): Promise<boolean> {
+  if (response.status !== 400 || response.redirected || !/^application\/json(?:;|$)/i.test(response.headers.get("content-type") ?? "")) return false;
+  const reader = response.clone().body?.getReader();
+  if (!reader) return false;
+  try {
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    let bytes = 0;
+    let text = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > 4096) return false;
+      text += decoder.decode(value, { stream: true });
+    }
+    const frame = JSON.parse(text + decoder.decode());
+    return rejectedHistoryParent(Object.assign(new Error("History reference rejected"), { error: frame }));
+  } catch { return false; }
+  finally { void reader.cancel().catch(() => {}); }
+}
+
 const REJECTION_WORDING = /unsupported|not supported|unknown|invalid|not allowed|unrecognized/i;
 const REFERENCE_UNAVAILABLE = /previous_response_id[^\n]*not available|previous[ _]response[^\n]*not found/i;
 
@@ -375,7 +407,7 @@ function isCheckpointReferenceFailure(error: unknown): boolean {
     || (/\bprevious_response_id\b/i.test(message) && REJECTION_WORDING.test(message));
 }
 
-async function checkpointScope(model: Model<"openai-responses">, options: BridgeOptions, request: Request): Promise<string> {
+async function checkpointScope(model: Model<"openai-responses">, options: RoutedBridgeOptions, request: Request, shared = false): Promise<string> {
   const headers = new Headers(request.headers);
   const supplied = responseHeaders(model, options);
   // Ignore only SDK-generated transport values; caller values stay in provenance.
@@ -384,8 +416,9 @@ async function checkpointScope(model: Model<"openai-responses">, options: Bridge
   }
   const credential = headers.get("authorization") ?? headers.get("cf-aig-authorization") ?? "";
   headers.delete("authorization");
-  return hashCanonical({ adapter: "openai-api-extension/responses-v1", destination: model.baseUrl,
-    requestUrl: request.url, protocol: "responses-websocket", credential,
+  return hashCanonical({ adapter: shared ? "openai-api-extension/keeper-v2" : "openai-api-extension/responses-v1", destination: model.baseUrl,
+    requestUrl: request.url, protocol: shared ? "keeper-responses" : "responses-websocket", credential,
+    ...(shared ? { provider: model.provider, proxy: options.websocketProxy, proxyCa: options.proxyCa } : {}),
     headers: Object.fromEntries(headers), suppliedHeaders: Object.fromEntries(supplied) });
 }
 
@@ -471,7 +504,7 @@ async function firstMessage(pending: Pending, signal: AbortSignal): Promise<Resp
         if (message.type === "response.failed" && message.response?.error) {
           // Keep the frame-level status/code so conflicting evidence is still fenced.
           const { response: _response, type: _type, ...frame } = message as Record<string, unknown>;
-          const failure = Object.assign(new Error("Responses request failed"), { error: { ...frame, error: message.response.error } });
+          const failure = Object.assign(new Error("Responses request failed"), { error: { ...frame, type: message.type, response: message.response, error: message.response.error } });
           if (isCheckpointReferenceFailure(failure) || isConnectionLimitError(failure)) throw failure;
         }
         return item.value.message;
@@ -587,8 +620,11 @@ export function createResponsesWebSocketBridge(
   };
   let connectionLimitRetried = false;
   // Compression applies only at the real HTTP send; WS/JSON bridge input stays raw.
+  // A lost repair POST is not a codec rejection. Fence identity resends before the outer retry owner sees it.
+  const beforeRetry = options.beforeNetworkRetry;
   const fallbackFetch = createResponsesHttpFetch(options.fetch, options.env, options.fixedProxy, options.proxyCa,
-    observer ? (encoding) => report("waiting", directionalTransportLabel("SSE", { upload: encoding })) : undefined, options.beforeNetworkRetry);
+    observer ? (encoding) => report("waiting", directionalTransportLabel("SSE", { upload: encoding })) : undefined,
+    beforeRetry ? async signal => !referenceRepairAttempted && beforeRetry(signal) : undefined);
   const statusKey = transportKey(model.baseUrl, options.sessionId);
   // Both recovery policies bind to effective wire identity, never an unused API key.
   let checkpointKey = statusKey;
@@ -705,23 +741,69 @@ export function createResponsesWebSocketBridge(
       }, proof);
   };
 
-  // SSE is a hard checkpoint gate: drop the policy-owned store:true (a hook's
-  // explicit store:false and a caller parent pass through unchanged).
+  const shared = options.checkpoints?.shared;
+  const permitsWireModel = (body: RequestBody) => !shared || body.model === model.id
+    || (typeof body.model === "string" && shared.permitsModel(body.model));
+  const rejectedKey = (id: string) => `${checkpointKey}\0parent:${createHash("sha256").update(id).digest("hex")}`;
+  const rejectParent = (id: string) => {
+    if (shared && options.sessionId) rejectedContinuationKeys.add(rejectedKey(id));
+    openCheckpointCooldown();
+  };
+  let history: Awaited<ReturnType<typeof planSharedCheckpoint>> | undefined;
+  let sharedCapture: { request: RequestBody; scopeHash: string; completion?: Record<string, unknown> } | undefined;
+  const selectHistory = async (request: Request, body: RequestBody) => {
+    history = undefined;
+    sharedCapture = undefined;
+    const cooldown = checkpointCooldown.get(checkpointKey);
+    if (!shared?.eligible || !permitsWireModel(body) || request.url !== shared.endpoint || sharedCheckpointEndpoint(model) !== request.url
+      || !request.headers.get("authorization")?.trim() || body.previous_response_id != null || body.background === true
+      || !Array.isArray(body.input) || wireAncestry !== "local"
+      || (cooldown && !checkpointProbe && (cooldown.probing || Date.now() < cooldown.retryAt))) return;
+    const scopeHash = await checkpointScope(model, options, request, true);
+    if (body.store === true) sharedCapture = { request: body, scopeHash };
+    if (checkpointProbe || recoveryProbe || referenceRepairAttempted) return;
+    const candidates = rejectedContinuationKeys.size === 0 ? shared.candidates : shared.candidates.filter(
+      ({ responseId }) => typeof responseId === "string" && !rejectedContinuationKeys.has(rejectedKey(responseId)));
+    history = await planSharedCheckpoint({ request: body, scopeHash, now: Date.now(), candidates });
+    request.signal.throwIfAborted();
+    return history.plan;
+  };
+  const reportHistory = (transport: "WS" | "SSE", full: RequestBody, sent: RequestBody) => {
+    if (!shared) return;
+    const parent = sent.previous_response_id != null;
+    const matched = parent && history?.plan?.previousResponseId === sent.previous_response_id ? history?.plan : undefined;
+    const caller = full.previous_response_id != null;
+    const bytes = (input: RequestBody["input"]) => input === undefined ? undefined : Buffer.byteLength(JSON.stringify(input));
+    const sentBytes = bytes(sent.input);
+    observeHistorySelection(model.baseUrl, options.sessionId, {
+      label: `${transport}/${parent ? "continuation" : "full"}`, checked: history?.checked ?? 0,
+      distance: matched ? history?.distance : undefined, matched: caller ? undefined : matched?.matchedInputCount ?? 0,
+      remaining: Array.isArray(sent.input) ? sent.input.length : undefined,
+      fullBytes: caller ? undefined : sent.input === full.input ? sentBytes : bytes(full.input), sentBytes,
+      reason: referenceRepairAttempted ? "repair" : caller ? "caller parent" : matched ? "matched" : !shared.eligible || !permitsWireModel(full) ? "policy"
+        : !history && checkpointCooldown.has(checkpointKey) ? "cooldown" : history?.reason ?? "unverified",
+    });
+  };
+  // Explicit SSE keeps the caller's storage choice. Auto fallback drops the WS policy's store:true.
   const sseFetch = async (fallbackRequest: Request, input?: RequestInfo | URL, init?: RequestInit) => {
     networkFailure = undefined;
-    const body = JSON.parse(await fallbackRequest.text()) as RequestBody;
-    wireAncestry = body.previous_response_id != null ? "server-dependent" : options.responseAncestry ?? "legacy";
-    if (body.previous_response_id != null) clearAnchor(true);
+    const full = JSON.parse(await fallbackRequest.text()) as RequestBody;
+    wireAncestry = full.previous_response_id != null ? "server-dependent" : options.responseAncestry ?? "legacy";
+    if (full.previous_response_id != null) clearAnchor(true);
     else if (!permitsFullHistory(wireAncestry)) {
       const error = new Error("Cannot continue server-dependent or unknown response ancestry without a validated parent");
       terminalRepairFailure = { error };
       throw error;
     }
-    if (options.checkpoints?.enabled === true && body.store === true) delete body.store;
+    if (options.checkpoints?.enabled === true && full.store === true) delete full.store;
+    const plan = shared && await selectHistory(fallbackRequest, full);
+    let body = plan ? plan.request as RequestBody : full;
     const decision = retentionDecision(model, fallbackRequest, body, options);
     observeRetentionOffer(model.baseUrl, options.sessionId, "http", decision);
     const offered = decision === "offered";
-    const wireRequest = new Request(fallbackRequest, { body: JSON.stringify(body), ...(offered ? { redirect: "error" } : {}) });
+    const wireBody = JSON.stringify(body);
+    const wireRequest = new Request(fallbackRequest, { body: wireBody, ...(offered || plan || sharedCapture ? { redirect: "error" } : {}) });
+    if (plan) wireRequest.headers.delete("content-length");
     if (offered) wireRequest.headers.set("X-Responses-Retention", "v1");
     if (!options.fetch) negotiateSseResponse(wireRequest);
     // Preserve the SDK's URL/init send shape for caller fetch and shared compression.
@@ -730,16 +812,35 @@ export function createResponsesWebSocketBridge(
     const replaySignal = (replay || offered) && options.timeoutMs && options.timeoutMs > 0
       ? AbortSignal.any([wireRequest.signal, AbortSignal.timeout(options.timeoutMs), ...(options.signal ? [options.signal] : [])])
       : undefined;
+    const initialBody = body;
+    const send = (payload: RequestBody) => {
+      reportHistory("SSE", full, payload);
+      const serialized = payload === initialBody ? wireBody : JSON.stringify(payload);
+      if (input === undefined && payload === initialBody) return fallbackFetch(wireRequest, replaySignal ? { signal: replaySignal } : undefined);
+      return input === undefined ? fallbackFetch(new Request(fallbackRequest, { headers: wireRequest.headers, body: serialized, redirect: "error" }), replaySignal ? { signal: replaySignal } : undefined)
+        : fallbackFetch(input, { ...init, headers: wireRequest.headers, body: serialized,
+          ...(offered || plan || sharedCapture ? { redirect: "error" } : {}), ...(replaySignal ? { signal: replaySignal } : {}) });
+    };
     let response: Response;
     try {
-      response = input === undefined ? await fallbackFetch(wireRequest, replaySignal ? { signal: replaySignal } : undefined)
-        : await fallbackFetch(input, { ...init, headers: wireRequest.headers, body: JSON.stringify(body),
-          ...(offered ? { redirect: "error" } : {}), ...(replaySignal ? { signal: replaySignal } : {}) });
+      response = await send(body);
+      if (plan && !referenceRepairAttempted && await rejectedHttpParent(response)) {
+        wireRequest.signal.throwIfAborted();
+        replaySignal?.throwIfAborted();
+        options.signal?.throwIfAborted();
+        referenceRepairAttempted = true;
+        rejectParent(plan.previousResponseId);
+        sharedCapture = undefined;
+        void response.body?.cancel().catch(() => {});
+        body = full;
+        response = await send(body);
+      }
+      if (response.redirected || response.status !== 200) sharedCapture = undefined;
     } catch (error) {
       if (!replaySignal?.aborted) markNetworkFailure(error, "sse", true, "before_response");
       throw error;
     }
-    const transport = directionalTransportLabel("SSE", {
+    const transport = directionalTransportLabel(shared ? body.previous_response_id != null ? "SSE/continuation" : "SSE/full" : "SSE", {
       upload: getRequestCompressionEncoding(response),
       download: response.headers.get("content-encoding") ?? undefined,
     });
@@ -935,7 +1036,7 @@ export function createResponsesWebSocketBridge(
         // Keep a hook's explicit store:false (privacy veto); only policy store:true is dropped.
         const bareBody: RequestBody = requestBody.store === false ? { ...strippedBody, store: false } : strippedBody;
         request.signal.throwIfAborted();
-        const durable = resolveCheckpoints(requestBody.store === true);
+        const durable = permitsWireModel(requestBody) && resolveCheckpoints(requestBody.store === true);
         cooldownSuppressed = options.checkpoints?.enabled === true && !durable;
         if (cooldownSuppressed || checkpointProbe || recoveryProbe) clearAnchor();
         const fullBody = durable && requestBody.previous_response_id != null ? requestBody : bareBody;
@@ -945,10 +1046,11 @@ export function createResponsesWebSocketBridge(
         // Cooldown body: a caller-owned parent keeps its lineage (hasFullHistory stays false).
         const cooldownBody: RequestBody = requestBody.previous_response_id != null
           ? { ...bareBody, previous_response_id: requestBody.previous_response_id } : bareBody;
-        const scopeHash = durable && requestBody.store === true ? await checkpointScope(model, options, request) : undefined;
+        const scopeHash = !shared && durable && requestBody.store === true ? await checkpointScope(model, options, request) : undefined;
         const candidate = durable ? options.checkpoints?.candidate : undefined;
-        const plan = scopeHash && candidate ? await planCheckpoint({ request: requestBody as Record<string, unknown>,
-          candidate, scopeHash, now: Date.now(), eligible: true }) : undefined;
+        const plan = shared ? await selectHistory(request, requestBody)
+          : scopeHash && candidate ? await planCheckpoint({ request: requestBody as Record<string, unknown>,
+            candidate, scopeHash, now: Date.now(), eligible: true }) : undefined;
         // A pre-execution rejection of the bridge-owned cached anchor may
         // retry once on a fresh WebSocket with the saved complete request and
         // the parent removed. Only an explicit invalid-reference rejection of
@@ -992,13 +1094,14 @@ export function createResponsesWebSocketBridge(
           // another one on later turns.
           const anchorRejected = acquired.key !== undefined && rejectedContinuationKeys.has(acquired.key);
           // Preserve caller ancestry and proven nonpersistent continuations without durable planning.
-          const inherited = durable && requestBody.previous_response_id == null
+          const inherited = !shared && durable && requestBody.previous_response_id == null
             && (acquired.connection.continuation?.hasFullHistory === false
               || acquired.connection.continuation?.expiresAt !== undefined
               || (requestBody.store !== true && acquired.connection.continuation?.encodedOutput !== undefined))
             ? cachedBody(acquired.connection, requestBody) : undefined;
-          const delta = recoveryState !== undefined || stripRejectedParent || anchorRejected || !cacheEnabled(options)
-            ? undefined
+          const delta = recoveryState !== undefined || stripRejectedParent ? undefined
+            : shared ? plan?.request as RequestBody | undefined
+            : anchorRejected || !cacheEnabled(options) ? undefined
             : durable ? ((inherited !== requestBody ? inherited : undefined) ?? (plan?.request as RequestBody | undefined))
               : cachedBody(acquired.connection, requestBody);
           // Cooldown keeps checkpoints fully off: full history, no store, no
@@ -1049,7 +1152,7 @@ export function createResponsesWebSocketBridge(
             pending.hasFullHistory = false;
           }
           storedAnchorAttempted ||= storedAnchorSent;
-          pending.hasFullHistory &&= bridgeOwnedParent === undefined || (durable && delta === plan?.request)
+          pending.hasFullHistory &&= bridgeOwnedParent === undefined || (plan !== undefined && delta === plan.request)
             || acquired.connection.continuation?.hasFullHistory === true;
           if (lineageChain) pending.hasFullHistory = false;
           if (!pending.hasFullHistory) pending.ancestry = "server-dependent";
@@ -1062,12 +1165,14 @@ export function createResponsesWebSocketBridge(
           const wsLabel = () => directionalTransportLabel(kind, { bidirectional: getWebSocketCompressionEncoding(socket.platformSocket.extensions) });
           if (socket.readyState === 0) report("connecting", kind);
           pending.onSent = () => {
+            reportHistory("WS", requestBody, body);
             if (checkpointProbe && pending?.sentStore) checkpointProbe.attempted = true;
             report("waiting", wsLabel());
           };
           request.signal.throwIfAborted();
           acquired.connection.sendStarted = false;
           networkFailure = undefined;
+          if (stripRejectedParent || body.store !== true || !pending.hasFullHistory) sharedCapture = undefined;
           pending.connection.ws.send({ type: "response.create", ...body } as ResponsesClientEvent);
           if (socket.readyState === 1) pending.onSent();
           try {
@@ -1119,7 +1224,7 @@ export function createResponsesWebSocketBridge(
             // checkpoint intent: repair once (full history, fields omitted)
             // and open the cooldown. Auth/ambiguous failures never qualify.
             if (durable && checkpointIntentSent && !request.signal.aborted && !stripRejectedParent && isCheckpointReferenceFailure(error)
-              && hasFullHistory) {
+              && hasFullHistory && (!shared || bridgeOwnedParent === undefined)) {
               checkpointFailedSignal = error;
               openCheckpointCooldown(); // first signal: cooldown opens now,
               // whether the repair below succeeds, fails or is fenced.
@@ -1130,10 +1235,11 @@ export function createResponsesWebSocketBridge(
                 continue;
               }
             }
-            if (hasFullHistory && bridgeOwnedParent !== undefined
+            if (hasFullHistory && typeof bridgeOwnedParent === "string" && bridgeOwnedParent.length > 0
               && ((isInvalidPreviousResponseIdError(error) && !hasConflictingEvidence(error))
-                || (isMissingPreviousResponseError(error) && isCheckpointReferenceFailure(error)))) {
-              clearAnchor();
+                || (shared ? rejectedHistoryParent(error) : isMissingPreviousResponseError(error) && isCheckpointReferenceFailure(error)))) {
+              if (shared) rejectParent(bridgeOwnedParent);
+              else clearAnchor();
               if (acquired.key && isInvalidPreviousResponseIdError(error)) rejectedContinuationKeys.add(acquired.key);
               if (invalidRefRetry && !request.signal.aborted) {
                 invalidRefRetry = false;
@@ -1220,6 +1326,9 @@ export function createResponsesWebSocketBridge(
       return referenceRepairAttempted;
     },
     observeProviderEvent(event) {
+      if (!pending?.completion && sharedCapture && event && typeof event === "object" && "type" in event && event.type === "response.completed") {
+        sharedCapture.completion = structuredClone(event) as Record<string, unknown>;
+      }
       if (referenceRepairAttempted && event && typeof event === "object" && "type" in event
         && typeof event.type === "string" && event.type.length > 0 && event.type !== "error" && event.type !== "response.failed") {
         referenceRepairStarted = true;
@@ -1260,31 +1369,36 @@ export function createResponsesWebSocketBridge(
         }
       }
       recordResponseAncestry(output, pending?.ancestry ?? wireAncestry);
-      if (!pending) { releaseProbes(); return; }
-      const completed = responseEventOutput(pending.completion ?? {});
+      const completed = responseEventOutput(pending?.completion ?? sharedCapture?.completion ?? {});
       let encodedOutput: unknown[] | undefined;
-      if (options.checkpoints && (options.checkpoints.enabled || !pending.hasFullHistory || (pending.sentStore && completed?.store === true))
+      if (options.checkpoints && (sharedCapture || (pending && (options.checkpoints.enabled || !pending.hasFullHistory || (pending.sentStore && completed?.store === true))))
         && completed && completed.id === output.responseId) {
         try { encodedOutput = await options.checkpoints.encodeOutput(output); }
         catch { /* Unsupported host codec: no locally proven continuation. */ }
       }
       const outputComplete = encodedOutput !== undefined && completed !== undefined
         && responseOutputItemsCapturable(completed.output, encodedOutput);
-      if (pending.scopeHash && pending.hasFullHistory && pending.sentStore === true
+      const capture = sharedCapture ?? (pending?.scopeHash && pending.hasFullHistory && pending.sentStore
+        ? { request: pending.request, scopeHash: pending.scopeHash } : undefined);
+      if (capture && completed && outputComplete && encodedOutput && completed.store !== false
         && (output.stopReason === "stop" || output.stopReason === "toolUse")) {
         try {
-          if (completed && completed.store !== false && outputComplete) {
-            const checkpoint = await captureCheckpoint({ request: pending.request as Record<string, unknown>,
-              responseId: completed.id, encodedPrefix: [...(pending.request.input ?? []), ...encodedOutput!],
-              scopeHash: pending.scopeHash, completed: true, stored: true, fullHistory: true, now: Date.now() });
-            if (checkpoint) (output as AssistantMessage & { responseCheckpoint?: ResponseCheckpoint }).responseCheckpoint = checkpoint;
+          // Keeper expands the original output. Even an optional tool status must round-trip.
+          if (!shared || (completed.store === true && !referenceRepairAttempted && !options.signal?.aborted
+            && canonicalJson(completed.output) === canonicalJson(encodedOutput))) {
+            const checkpoint = await (shared ? captureSharedCheckpoint : captureCheckpoint)({ request: capture.request,
+              responseId: completed.id, encodedPrefix: [...(capture.request.input ?? []), ...encodedOutput],
+              scopeHash: capture.scopeHash, completed: true, stored: true, fullHistory: true, now: Date.now() });
+            if (checkpoint && !options.signal?.aborted) Object.assign(output, { responseCheckpoint: checkpoint });
           }
         } catch { /* Unsupported host codec: full history stays canonical, no attestation. */ }
       }
+      if (!pending) { releaseProbes(); return; }
       const currentGeneration = pending.anchorGeneration === pending.connection.anchorGeneration
         && (!pending.key || connections.get(pending.key) === pending.connection);
       if (!currentGeneration) pending.keep = false;
-      if (currentGeneration && output.stopReason !== "error" && output.stopReason !== "aborted" && output.responseId && cacheEnabled(options)) {
+      if (shared && pending.hasFullHistory) pending.connection.continuation = undefined;
+      else if (currentGeneration && output.stopReason !== "error" && output.stopReason !== "aborted" && output.responseId && cacheEnabled(options)) {
         pending.connection.continuation = {
           request: pending.request,
           responseId: output.responseId,
@@ -1315,7 +1429,7 @@ export function createResponsesWebSocketBridge(
         if (current && current === checkpointProbe?.state) checkpointCooldown.delete(checkpointKey);
       } else if (checkpointProbe?.attempted && output.stopReason !== "aborted") openCheckpointCooldown();
       const continuation = pending.connection.continuation;
-      if (continuation && pending.key && connections.get(pending.key) === pending.connection
+      if (!shared && continuation && pending.key && connections.get(pending.key) === pending.connection
         && pending.anchorGeneration === pending.connection.anchorGeneration && pending.sentStore === true && completed?.store === true
         && completed.id === output.responseId && outputComplete
         && (output.stopReason === "stop" || output.stopReason === "toolUse")

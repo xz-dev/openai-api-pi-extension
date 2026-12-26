@@ -10,7 +10,8 @@ import { discoverAndLoadExtensions, ModelRuntime, SessionManager } from "@earend
 import { catalogScope, createOpenAIApiProvider } from "../index.ts";
 import { closeResponsesWebSockets, createResponsesWebSocketBridge } from "../src/responses-websocket-fetch.ts";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/compat";
-import { readJsonBody } from "./fixtures/wire-decode.ts";
+import { decodeJsonBody, readJsonBody } from "./fixtures/wire-decode.ts";
+import { formatRecoveryDiagnostics } from "../src/recovery-observability.ts";
 
 const user = (text: string) => ({ role: "user" as const, content: text, timestamp: 1 });
 const input = (text: string) => ({ role: "user", content: [{ type: "input_text", text }] });
@@ -41,8 +42,21 @@ async function harness(t: any) {
   const urls: (string | undefined)[] = [];
   let accountHeader = "x-tenant";
   const httpFrames: any[] = [];
+  let rejectHttp: number | undefined;
+  const postCodecs: (string | undefined)[] = [];
+  let dropFull = false;
   const http = createServer(async (request, response) => {
     httpFrames.push(await readJsonBody(request));
+    postCodecs.push(request.headers["content-encoding"]);
+    if (dropFull && !httpFrames.at(-1).previous_response_id) {
+      response.destroy();
+      return;
+    }
+    if (rejectHttp && httpFrames.at(-1).previous_response_id) {
+      response.writeHead(rejectHttp, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: { type: "invalid_request_error", code: "previous_response_not_found" } }));
+      return;
+    }
     response.writeHead(200, { "content-type": "text/event-stream" });
     for (const event of events(`opaque_${++generations}`)) response.write(`data: ${JSON.stringify(event)}\n\n`);
     response.end("data: [DONE]\n\n");
@@ -106,6 +120,9 @@ async function harness(t: any) {
     models.setProvider(createOpenAIApiProvider([], undefined, getRawCheckpointExclude)); return models;
   };
   return { dir, frames, httpFrames, headers, urls, model, options, stored, wss, makeModels,
+    postCodecs,
+    set dropFull(value: boolean) { dropFull = value; },
+    set rejectHttp(value: number | undefined) { rejectHttp = value; },
     set handshakeStatus(value: number | undefined) { handshakeStatus = value; },
     set accountHeader(value: string) { accountHeader = value; },
     recordGeneration: () => `opaque_${++generations}`,
@@ -115,6 +132,298 @@ async function harness(t: any) {
     set outputItems(value: typeof outputItems) { outputItems = value; },
     set mutateEvent(value: typeof mutateEvent) { mutateEvent = value; } };
 }
+
+async function keeperFixture(t: import("node:test").TestContext) {
+  const h = await harness(t);
+  const original = process.env.OPENAI_API_EXTENSION_CHECKPOINT_BASE_URL;
+  process.env.OPENAI_API_EXTENSION_CHECKPOINT_BASE_URL = h.model.baseUrl;
+  t.after(() => {
+    if (original === undefined) delete process.env.OPENAI_API_EXTENSION_CHECKPOINT_BASE_URL;
+    else process.env.OPENAI_API_EXTENSION_CHECKPOINT_BASE_URL = original;
+  });
+  h.mutateEvent = (event) => {
+    if (event.type === "response.completed") event.response.store = true;
+    return event;
+  };
+  return h;
+}
+
+for (const method of ["stream", "streamSimple"] as const) {
+  test(`${method}: verified Keeper selects only exact active history, including on a warm socket`, async (t) => {
+    const h = await keeperFixture(t);
+    const provider = createOpenAIApiProvider();
+    const turn = (messages: any[], extra = {}) => provider[method](h.model, { messages }, { ...h.options, ...extra }).result();
+    const first: any = await turn([user("one")]);
+    assert.equal(first.responseCheckpoint?.version, 2);
+    const prefix = [user("one"), first, user("two")];
+    const second: any = await turn(prefix);
+    assert.equal(h.frames[1].previous_response_id, first.responseId);
+    assert.equal(h.headers.length, 1);
+    assert.ok(second.responseCheckpoint.inputCount > first.responseCheckpoint.inputCount);
+    const third = [...prefix, second, user("three")];
+    const branch = structuredClone(third);
+    delete branch[3].responseId;
+    const result: any = await turn(branch, { transport: "sse" });
+    assert.equal(result.stopReason, "stop");
+    assert.equal(result.responseCheckpoint, undefined);
+    assert.equal(h.httpFrames[0].store, false);
+    assert.equal(h.httpFrames[0].previous_response_id, first.responseId);
+    assert.deepEqual(h.httpFrames[0].input, [input("two"), message(second.responseId), input("three")]);
+    const info = formatRecoveryDiagnostics(h.model.baseUrl, h.options.sessionId).join("\n");
+    assert.match(info, /SSE\/continuation matched; distance=1 checked=1 matched=2 remaining=3/);
+    assert.doesNotMatch(info, /opaque_|dummy-durable-key|three/);
+    assert.doesNotMatch(formatRecoveryDiagnostics(h.model.baseUrl, "other").join("\n"), /History:/);
+    await turn(third, { transport: "sse" });
+    assert.equal(h.httpFrames.at(-1).previous_response_id, second.responseId);
+    for (const options of [{ apiKey: "rotated" }, { headers: { "X-Tenant": "foreign" } }, { cacheRetention: "none" },
+      { responseCheckpointExclude: ["*"] }, { responseCheckpointMode: "invalid" }]) {
+      await turn(prefix, { transport: "sse", ...options });
+      assert.equal(h.httpFrames.at(-1).previous_response_id, undefined);
+    }
+    await turn(prefix, { responseCheckpointExclude: ["blocked"], onPayload: (p: any) => ({ ...p, model: "blocked" }) });
+    assert.equal(h.frames.at(-1).previous_response_id, undefined);
+    assert.notEqual(h.frames.at(-1).store, true);
+    const foreign = await provider[method]({ ...h.model, provider: "unverified" }, { messages: prefix }, { ...h.options, transport: "sse" }).result();
+    assert.equal(foreign.stopReason, "stop");
+    assert.equal(h.httpFrames.at(-1).previous_response_id, undefined);
+    const changed = { ...h.model, baseUrl: `${h.model.baseUrl}/other` };
+    process.env.OPENAI_API_EXTENSION_CHECKPOINT_BASE_URL = changed.baseUrl;
+    await provider[method](changed, { messages: prefix }, { ...h.options, transport: "sse" }).result();
+    assert.equal(h.httpFrames.at(-1).previous_response_id, undefined);
+    process.env.OPENAI_API_EXTENSION_CHECKPOINT_BASE_URL = h.model.baseUrl;
+    await turn([user("edited"), first, user("two")]);
+    assert.equal(h.frames.at(-1).previous_response_id, undefined);
+    await turn([user("one"), first, user("different branch")]);
+    assert.equal(h.frames.at(-1).previous_response_id, first.responseId);
+    await turn([user("one"), user("two")]);
+    assert.equal(h.frames.at(-1).previous_response_id, undefined);
+    await turn(prefix, { transport: "sse", onPayload: (payload: any) => ({ ...payload, previous_response_id: "caller", input: [input("delta")] }) });
+    assert.equal(h.httpFrames.at(-1).previous_response_id, "caller");
+    assert.deepEqual(h.httpFrames.at(-1).input, [input("delta")]);
+    delete process.env.OPENAI_API_EXTENSION_CHECKPOINT_BASE_URL;
+    await turn(prefix, { transport: "sse" });
+    assert.equal(h.httpFrames.at(-1).previous_response_id, undefined);
+  });
+}
+
+test("verified Keeper: a missing wire ID, failed or aborted sibling cannot erase an older checkpoint", async (t) => {
+  const h = await keeperFixture(t);
+  const provider = createOpenAIApiProvider();
+  const seed = await provider.stream(h.model, { messages: [user("one")] }, h.options).result();
+  const messages = [user("one"), seed, user("two")];
+  for (const mode of ["missing", "failed", "aborted", "partial-error"]) {
+    const controller = new AbortController();
+    const before = h.frames.length;
+    h.behavior = (socket) => {
+      const stream = events(h.recordGeneration());
+      if (mode === "missing") {
+        for (const event of stream) if (event.response) delete event.response.id;
+        stream.at(-1).response.store = true;
+      } else {
+        stream.pop();
+        if (mode === "partial-error") stream.push({ type: "error", error: { type: "invalid_request_error", code: "previous_response_not_found" } });
+        if (mode === "failed") stream.push({ type: "response.failed", response: { status: "failed", error: { message: "fixture" } } });
+      }
+      for (const event of stream) socket.send(JSON.stringify(event));
+      return true;
+    };
+    const source = provider.stream(h.model, { messages }, { ...h.options, signal: controller.signal });
+    if (mode === "aborted") for await (const event of source) if (event.type === "text_delta") controller.abort();
+    const output: any = await source.result();
+    assert.equal(output.stopReason, mode === "missing" ? "stop" : mode === "aborted" ? "aborted" : "error");
+    if (mode === "missing") assert.ok(!output.responseId);
+    assert.equal(output.responseCheckpoint, undefined);
+    assert.equal(h.frames.length, before + 1);
+    assert.equal(h.frames.at(-1).previous_response_id, seed.responseId);
+  }
+  assert.equal(h.httpFrames.length, 0);
+});
+
+test("verified Keeper: auto 426 fallback rechecks the same parent without forcing SSE storage", async (t) => {
+  const h = await keeperFixture(t);
+  const provider = createOpenAIApiProvider();
+  const seed = await provider.stream(h.model, { messages: [user("one")] }, h.options).result();
+  closeResponsesWebSockets();
+  h.handshakeStatus = 426;
+  const output = await provider.stream(h.model, { messages: [user("one"), seed, user("two")] }, h.options).result();
+  assert.equal(output.stopReason, "stop");
+  assert.equal(h.frames.length, 1);
+  assert.equal(h.httpFrames.length, 1);
+  assert.equal(h.httpFrames[0].previous_response_id, seed.responseId);
+  assert.equal(h.httpFrames[0].store, undefined);
+  assert.match(formatRecoveryDiagnostics(h.model.baseUrl, h.options.sessionId).join("\n"), /SSE\/continuation matched/);
+});
+
+test("verified Keeper: a retained continuation resumes by cursor instead of selecting another parent", async (t) => {
+  const h = await keeperFixture(t);
+  const provider = createOpenAIApiProvider();
+  const seed = await provider.stream(h.model, { messages: [user("one")] }, h.options).result();
+  const old = process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL;
+  process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL = h.model.baseUrl;
+  t.after(() => {
+    if (old === undefined) delete process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL;
+    else process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL = old;
+  });
+  const frames = events("resp_new").map((event, sequence_number) => `data: ${JSON.stringify({ ...event, sequence_number })}\n\n`);
+  const requests: string[] = [];
+  const send: typeof fetch = async (url, init) => {
+    const request = new Request(url, init);
+    requests.push(request.method);
+    if (request.method === "POST") {
+      assert.equal(request.headers.get("x-responses-retention"), "v1");
+      const body: any = decodeJsonBody(Buffer.from(await request.arrayBuffer()), request.headers.get("content-encoding"));
+      assert.equal(body.previous_response_id, seed.responseId);
+      return new Response(frames.slice(0, 3).join(""), { headers: { "content-type": "text/event-stream",
+        "x-responses-retention": "v1; grace=300", "x-responses-operation": "B".repeat(43) } });
+    }
+    assert.equal(new URL(request.url).search, "?stream=true&starting_after=2");
+    return new Response(frames.slice(3).join(""), { headers: { "content-type": "text/event-stream" } });
+  };
+  const result = await provider.stream(h.model, { messages: [user("one"), seed, user("two")] }, {
+    ...h.options, fetch: send, transport: "sse", onPayload: (payload: any) => ({ ...payload, store: true }),
+  }).result();
+  assert.deepEqual(requests, ["POST", "GET"]);
+  assert.equal(result.stopReason, "stop");
+  assert.equal(result.usage.totalTokens, 2);
+  assert.deepEqual(result.content.map(part => part.type === "text" && part.text), ["ok"]);
+  const diagnostics = formatRecoveryDiagnostics(h.model.baseUrl, h.options.sessionId).join("\n");
+  assert.match(diagnostics, /SSE\/recovery foreground-get attempt=1 cursor=2/);
+  assert.doesNotMatch(diagnostics, /BBBB|resp_new|opaque_/);
+});
+
+test("verified Keeper: losing an accepted compressed full repair never sends another POST", async (t) => {
+  const h = await keeperFixture(t);
+  const provider = createOpenAIApiProvider();
+  const first = await provider.streamSimple(h.model, { messages: [user("seed".repeat(4096))] }, h.options).result();
+  h.rejectHttp = 400;
+  h.dropFull = true;
+  const messages = [user("seed".repeat(4096)), first, user("new")];
+  const output = await provider.streamSimple(h.model, { messages }, { ...h.options, transport: "sse", signal: AbortSignal.timeout(9000) }).result();
+  assert.equal(output.stopReason, "error");
+  assert.ok(h.postCodecs[1], "full repair should exercise the cold compressed path");
+  assert.deepEqual(h.httpFrames.map(f => !!f.previous_response_id), [true, false]);
+  assert.equal(h.httpFrames[1].input.length, 3);
+});
+
+test("verified Keeper: strict WS reads do not lose full ancestry, even with storage disabled", async (t) => {
+  const h = await keeperFixture(t);
+  const provider = createOpenAIApiProvider();
+  const first = await provider.stream(h.model, { messages: [user("one")] }, h.options).result();
+  const prefix = [user("one"), first, user("two")];
+  const second: any = await provider.stream(h.model, { messages: prefix }, { ...h.options, transport: "websocket" }).result();
+  assert.equal(h.frames[1].previous_response_id, first.responseId);
+  assert.equal(h.frames[1].store, false);
+  assert.equal(second.responseCheckpoint, undefined);
+  assert.notEqual(second.responseAncestry, "server-dependent");
+  const third = await provider.stream(h.model, { messages: [...prefix, second, user("three")] }, { ...h.options, transport: "sse" }).result();
+  assert.equal(third.stopReason, "stop");
+  assert.equal(h.httpFrames[0].previous_response_id, first.responseId);
+});
+
+test("verified Keeper: a rejected reference stays excluded when the cooldown ends", async (t) => {
+  const h = await keeperFixture(t);
+  const provider = createOpenAIApiProvider();
+  const turn = (messages: any[], transport: string) => provider.stream(h.model, { messages }, { ...h.options, transport }).result();
+  const first = await turn([user("one")], "auto");
+  const prefix = [user("one"), first, user("two")];
+  const second = await turn(prefix, "auto");
+  const messages = [...prefix, second, user("three")];
+  h.rejectHttp = 400;
+  await turn(messages, "sse");
+  assert.equal(h.httpFrames[0].previous_response_id, second.responseId);
+  assert.equal(h.httpFrames.length, 2);
+  h.rejectHttp = undefined;
+  await turn(messages, "sse");
+  assert.equal(h.httpFrames[2].previous_response_id, undefined);
+  const later = Date.now() + 360_000;
+  t.mock.method(Date, "now", () => later);
+  await turn(messages, "sse");
+  assert.equal(h.httpFrames[3].previous_response_id, first.responseId);
+  assert.equal(h.httpFrames.length, 4);
+});
+
+test("verified Keeper: ambiguous HTTP errors and a failed repair cannot regenerate", async (t) => {
+  const h = await keeperFixture(t);
+  const provider = createOpenAIApiProvider();
+  const first = await provider.stream(h.model, { messages: [user("one")] }, h.options).result();
+  const messages = [user("one"), first, user("two")];
+  const error = { type: "invalid_request_error", code: "previous_response_not_found" };
+  for (const frame of [{ status: 403, error }, { response: { id: "started" }, error }, { error: { ...error, param: "model" } },
+    { type: "response.failed", error }, { error, padding: "界".repeat(5000) }, { error }]) {
+    let attempts = 0;
+    const result = await provider.stream(h.model, { messages }, { ...h.options, transport: "sse", fetch: async () => {
+      attempts++;
+      return Response.json(frame, { status: 400 });
+    } }).result();
+    assert.equal(result.stopReason, "error");
+    assert.equal(attempts, Object.keys(frame).length === 1 && frame.error === error ? 2 : 1);
+  }
+});
+
+test("verified Keeper: only definitive pre-start WS rejection permits a full repair", async (t) => {
+  const h = await keeperFixture(t);
+  const provider = createOpenAIApiProvider();
+  const first = await provider.stream(h.model, { messages: [user("one")] }, h.options).result();
+  const messages = [user("one"), first, user("two")];
+  const error = { type: "invalid_request_error", code: "previous_response_not_found" };
+  for (const reject of [
+    { type: "response.failed", response: { id: "started", status: "failed", error } },
+    { type: "error", status: 403, error },
+    { type: "error", error },
+  ]) {
+    h.behavior = (socket, frame) => {
+      if (!frame.previous_response_id) return false;
+      socket.send(JSON.stringify(reject));
+      return true;
+    };
+    const before = h.frames.length;
+    const output = await provider.stream(h.model, { messages }, { ...h.options, transport: "websocket" }).result();
+    const repaired = !reject.response && !reject.status;
+    assert.equal(h.frames[before].previous_response_id, first.responseId);
+    assert.equal(output.stopReason, repaired ? "stop" : "error");
+    assert.equal(h.frames.length - before, repaired ? 2 : 1);
+  }
+  assert.equal(h.frames.at(-1).previous_response_id, undefined);
+  assert.deepEqual(h.frames.at(-1).input, [input("one"), message(first.responseId!), input("two")]);
+  assert.equal(h.frames.at(-1).store, false);
+  assert.equal(h.httpFrames.length, 0);
+});
+
+test("verified Keeper: concurrent siblings and late summaries never replace active ancestry", async (t) => {
+  const h = await keeperFixture(t);
+  const provider = createOpenAIApiProvider();
+  const turn = (messages: any[], options = {}) => provider.streamSimple(h.model, { messages }, { ...h.options, ...options }).result();
+  const seed = await turn([user("one")]);
+  const same = [user("one"), seed, user("same")];
+  const [left, right] = await Promise.all([turn(same), turn(same)]);
+  await turn([user("one"), seed, user("summary")]);
+  for (const branch of [left, right]) {
+    await turn([...same, branch, user("next")], { transport: "sse" });
+    assert.equal(h.httpFrames.at(-1).previous_response_id, branch.responseId);
+  }
+  await turn(same, { transport: "sse" });
+  assert.equal(h.httpFrames.at(-1).previous_response_id, seed.responseId);
+  await turn([user("compacted"), seed, user("same")], { transport: "sse" });
+  assert.equal(h.httpFrames.at(-1).previous_response_id, undefined);
+});
+
+for (const status of [400, 401, 403, 500]) test(`verified Keeper SSE parent rejection ${status}: no ancestor walk`, async (t) => {
+  const h = await keeperFixture(t);
+  const provider = createOpenAIApiProvider();
+  const first = await provider.streamSimple(h.model, { messages: [user("one")] }, h.options).result();
+  const messages = [user("one"), first, user("two")];
+  h.rejectHttp = status;
+  const result = await provider.streamSimple(h.model, { messages }, { ...h.options, transport: "sse" }).result();
+  assert.equal(h.httpFrames[0].previous_response_id, first.responseId);
+  assert.equal(h.httpFrames.length, status === 400 ? 2 : 1);
+  assert.equal(result.stopReason, status === 400 ? "stop" : "error");
+  if (status === 400) {
+    assert.equal(h.httpFrames[1].previous_response_id, undefined);
+    assert.equal(h.httpFrames[1].store, false);
+    assert.deepEqual(h.httpFrames[1].input, [input("one"), message(first.responseId!), input("two")]);
+    assert.match(formatRecoveryDiagnostics(h.model.baseUrl, h.options.sessionId).join("\n"), /SSE\/full repair/);
+  }
+});
 
 for (const method of ["stream", "streamSimple"] as const) for (const transport of ["sse", "auto", "websocket", "websocket-cached"] as const) {
   test(`${method}/${transport}: local ancestry persists with checkpoints off and stays off provider wire`, async (t) => {

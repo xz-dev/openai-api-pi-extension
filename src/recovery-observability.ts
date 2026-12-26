@@ -1,3 +1,5 @@
+import type { SharedCheckpointMissReason } from "./shared-checkpoints.ts";
+
 const MAX_RECOVERY_EVENTS = 8;
 const MAX_GATEWAY_STATES = 64;
 const OPERATION_PROOF_PATTERN = /^[A-Za-z0-9_-]{43}$/;
@@ -34,7 +36,23 @@ export type RecoveryEvent = {
   originTransport?: "sse" | "websocket";
 };
 
+type HistorySelection = {
+  label: "SSE/full" | "SSE/continuation" | "WS/full" | "WS/continuation";
+  distance?: number;
+  checked: number;
+  matched?: number;
+  remaining?: number;
+  fullBytes?: number;
+  sentBytes?: number;
+  reason: SharedCheckpointMissReason | "matched" | "policy" | "caller parent" | "cooldown" | "repair" | "unverified";
+};
+
+export function observeHistorySelection(baseUrl: string, sessionId: string | undefined, selection: HistorySelection): void {
+  stateFor(baseUrl, sessionId).history = selection;
+}
+
 type GatewayRecoveryState = {
+  history?: HistorySelection;
   lastOffer?: OfferObservation;
   retention: Partial<Record<RetentionSource, RetentionObservation>>;
   recoveryEvents: RecoveryEvent[];
@@ -42,6 +60,7 @@ type GatewayRecoveryState = {
 };
 
 export type GatewayRecoveryDiagnostics = {
+  history?: HistorySelection;
   lastOffer?: OfferObservation;
   retention: Partial<Record<RetentionSource, RetentionObservation>>;
   recoveryEvents: readonly RecoveryEvent[];
@@ -221,6 +240,7 @@ export function getRecoveryDiagnostics(baseUrl: string, sessionId?: string): Gat
   const state = diagnostics.get(key(baseUrl, sessionId));
   if (!state) return undefined;
   return {
+    ...(state.history ? { history: { ...state.history } } : {}),
     lastOffer: state.lastOffer && { ...state.lastOffer },
     retention: { ...state.retention },
     recoveryEvents: state.recoveryEvents.map((event) => ({ ...event })),
@@ -282,6 +302,12 @@ export function formatRecoveryDiagnostics(baseUrl: string, sessionId?: string): 
     `Retention handshake HTTP: ${formatRetention(current?.retention.http)}`,
     `Retention handshake WS 101: ${formatRetention(current?.retention.websocket)}`,
   ];
+  const history = current?.history;
+  if (history) {
+    lines.push(`History: ${history.label} ${history.reason}; distance=${history.distance ?? "unknown"} checked=${history.checked} `
+      + `matched=${history.matched ?? "unknown"} remaining=${history.remaining ?? "unknown"} `
+      + `input bytes: full=${history.fullBytes ?? "unknown"} sent=${history.sentBytes ?? "unknown"}`);
+  }
   const offer = current?.lastOffer;
   if (offer) {
     const state = current.retention[offer.source]?.state;

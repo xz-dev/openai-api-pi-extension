@@ -15,6 +15,41 @@ The [native Pi counterpart](https://github.com/xz-dev/pi/blob/main/docs/downstre
 has its own request owner. The extension uses one bridge when loaded on the
 fork, not a second native WebSocket planner.
 
+## Reuse verified Keeper history across SSE and WS (opt-in)
+
+Set `OPENAI_API_EXTENSION_CHECKPOINT_BASE_URL` to the exact API base of a
+Keeper deployment that shares stored history between HTTP and WS. Include the
+API prefix, not `/responses`. Use HTTPS; plain HTTP is accepted only on
+`127.0.0.1` or `[::1]` for local testing. Do not include credentials, a query
+or a fragment. This is a trust decision, not an endpoint discovery probe.
+Only `openai-api-extension` uses this setting.
+
+Both stream methods use the [v2 planner](../src/shared-checkpoints.ts) for new
+turns on that endpoint. The planner checks the longest stored prefix first,
+using the current branch, effective credentials, headers, proxy and the target
+model's encoded items. It can skip a newer missing or expired ID. New tools,
+model, effort, instructions and sampling can change. A rewritten historical ID,
+missing status or incomplete call/result pair cannot silently change history.
+No remote lookup or tool execution is needed. The planner does not resume an
+unfinished response.
+
+Reading an existing parent does not enable storage. Explicit SSE and uncached
+WS keep their normal defaults. A request with `store: false` can read but cannot
+publish a parent. To publish one, the request and successful terminal must both
+show `store: true`, and the complete original output must match SDK replay.
+A host without the terminal event hook cannot publish an SSE parent. Caller
+parents stay caller-owned. Unproven local ancestry cannot create a v2 record.
+
+`/provider-info` shows the actual create transport, full or continuation,
+ancestor distance (0 is latest), candidates checked, item counts and compact
+JSON input bytes before compression. It does not report token or billing savings.
+Only a definitive missing-parent error before execution permits a full HTTP
+repair, once. A lost repair is not retried as an uncompressed POST.
+
+Unset the variable to return to the original WS policy. No migration is needed:
+v1 and v2 readers skip incompatible metadata. The regular storage and exclusion
+rules below still apply.
+
 ## Choose when to request storage
 
 `responseCheckpointMode` selects the capability policy:
@@ -26,9 +61,10 @@ fork, not a second native WebSocket planner.
 | `declared` | Request only with an exact `compat.supportsResponseCheckpoints: true` declaration, or the official OpenAI service |
 
 Malformed mode values disable checkpoints. All modes still enforce transport,
-authentication, history and explicit payload exclusions. SSE, uncached
-`websocket`, unsupported Codex/ChatGPT modes and `cacheRetention: "none"` do not
-enable this extension feature. Absent transport resolves to `auto` for both
+authentication, history and explicit payload exclusions. SSE and uncached
+`websocket` do not request policy storage. They can reuse a parent only with
+shared Keeper history enabled. Unsupported Codex/ChatGPT modes and
+`cacheRetention: "none"` disable reuse. Absent transport resolves to `auto` for both
 provider stream entry points. The official OpenAI API-key guard checks effective
 Authorization, including model/request header overrides, not an unused `apiKey`.
 

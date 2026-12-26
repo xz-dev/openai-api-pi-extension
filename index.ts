@@ -30,7 +30,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/compat";
 import { createEnvironmentProxyFetch } from "pi-extension-utils/transport";
-import { adoptResponseAncestry, checkpointCandidate, checkpointsEnabled, encodeCheckpointOutput, responseAncestry, type CheckpointOptions,
+import { adoptResponseAncestry, checkpointAncestors, checkpointCandidate, checkpointsEnabled, sharedCheckpointEndpoint, encodeCheckpointOutput, responseAncestry, type CheckpointOptions,
   type ResponseAncestryState } from "./src/checkpoint-adapter.ts";
 import { compileCatalogInWorker, type CompileDeps } from "./src/metadata-compile.ts";
 import { selectDataSource } from "./src/metadata-packages.ts";
@@ -978,8 +978,12 @@ export function createOpenAIApiProvider(
   const bridgeOptions = (model: GatewayModel, context: Context, options: CheckpointOptions, ancestry: ResponseAncestryState) => {
     const raw = Object.hasOwn(options, "responseCheckpointExclude") ? options.responseCheckpointExclude : getRawCheckpointExclude();
     const mode = Object.hasOwn(options, "responseCheckpointMode") ? options.responseCheckpointMode : getRawCheckpointMode();
+    const policy = { ...options, responseCheckpointMode: mode };
+    const endpoint = sharedCheckpointEndpoint(model);
     return { ...options, fixedProxy, proxyCa: proxySnapshot?.proxyCa, responseAncestry: ancestry, footer, networkRecoveryOwner: "plugin" as const, checkpoints: {
-      enabled: checkpointsEnabled(model, { ...options, responseCheckpointMode: mode }, raw),
+      enabled: checkpointsEnabled(model, policy, raw),
+      shared: endpoint ? { endpoint, eligible: checkpointsEnabled(model, policy, raw, true), candidates: checkpointAncestors(context),
+        permitsModel: (id: string) => checkpointsEnabled({ ...model, id }, policy, raw, true) } : undefined,
       candidate: checkpointCandidate(context),
       encodeOutput: (output: piAI.AssistantMessage) => encodeCheckpointOutput(api, model, context, output),
     } };
@@ -995,9 +999,9 @@ export function createOpenAIApiProvider(
   const providerEventHook = (bridge: ResponsesWebSocketBridge, options: CheckpointOptions & {
     onProviderStreamEvent?: (event: unknown, model: GatewayModel) => void | Promise<void>;
   }) => async (event: unknown, model: GatewayModel) => {
-    await options.onProviderStreamEvent?.(event, model);
-    // SDK SSE start precedes decoding; only an accepted mapped provider event proves repair start.
+    // Snapshot terminal evidence before a caller hook can change the event.
     bridge.observeProviderEvent(event);
+    await options.onProviderStreamEvent?.(event, model);
   };
   const responsesStream = (method: "stream" | "streamSimple", model: GatewayModel, context: Context,
     suppliedOptions: Parameters<Provider<"openai-responses">["stream"]>[2]) => {

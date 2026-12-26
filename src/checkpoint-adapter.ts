@@ -119,8 +119,8 @@ export function responseHeaders(model: Model<"openai-responses">, options: Pick<
  * Plugin policy: [Response checkpoints](README.md#response-checkpoints); absent list defaults to [].
  * Paired native owner: https://github.com/xz-dev/pi/blob/patch/responses-websocket-transport/packages/ai/src/api/openai-responses.ts
  */
-export function checkpointsEnabled(model: Model<"openai-responses">, options: CheckpointOptions, raw: unknown): boolean {
-  if (options.cacheRetention === "none" || !["auto", "websocket-cached"].includes(options.transport ?? "auto")) return false;
+export function checkpointsEnabled(model: Model<"openai-responses">, options: CheckpointOptions, raw: unknown, shared = false): boolean {
+  if (options.cacheRetention === "none" || (!shared && !["auto", "websocket-cached"].includes(options.transport ?? "auto"))) return false;
   let host = "";
   try { host = new URL(model.baseUrl).hostname.toLowerCase(); } catch { return false; }
   if (model.provider === "openai-codex" || host === "chatgpt.com" || host.endsWith(".chatgpt.com")) return false;
@@ -140,6 +140,32 @@ export function checkpointsEnabled(model: Model<"openai-responses">, options: Ch
   if (!Array.isArray(exclude) || !Array.from(exclude).every((pattern) => typeof pattern === "string")) return false;
   return !exclude.some((pattern) => pattern === "*" || [model.provider, model.id, `${model.provider}/${model.id}`]
     .some((target) => minimatch(target, pattern, { nocase: true })));
+}
+
+/** Only an explicit, exact Keeper deployment can attest to shared expansion semantics. */
+export function sharedCheckpointEndpoint(model: Model<"openai-responses">): string | undefined {
+  const configured = process.env.OPENAI_API_EXTENSION_CHECKPOINT_BASE_URL?.trim().replace(/\/+$/, "");
+  if (!configured || model.provider !== "openai-api-extension" || model.baseUrl.replace(/\/+$/, "") !== configured) return;
+  const url = URL.parse(configured);
+  if (!url || url.username || url.password || url.search || url.hash) return;
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(url.hostname))) return;
+  return `${configured}/responses`;
+}
+
+export function checkpointAncestors(context: Context) {
+  const candidates: (CheckpointCandidate & { distance: number })[] = [];
+  let distance = 0;
+  for (let i = context.messages.length - 1; i >= 0; i--) {
+    const message = context.messages[i];
+    if (message.role !== "assistant") continue;
+    const { responseId, stopReason } = message;
+    const responseCheckpoint = (message as AssistantMessage & { responseCheckpoint?: unknown }).responseCheckpoint;
+    if ((stopReason === "stop" || stopReason === "toolUse") && responseId && responseCheckpoint) {
+      candidates.push({ responseId, responseCheckpoint, distance });
+    }
+    distance++;
+  }
+  return candidates;
 }
 
 export function checkpointCandidate(context: Context): CheckpointCandidate | undefined {
