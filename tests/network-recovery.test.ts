@@ -536,6 +536,64 @@ for (const method of methods) for (const fault of ["gap", "wrong-id", "denied", 
   });
 }
 
+for (const mode of ["exhaust", "cancel", "deadline"] as const) {
+  test(`foreground GET shares one bounded recovery clock: ${mode}`, { timeout: 4000 }, async (t) => {
+    const baseUrl = "https://fixture.invalid/v1";
+    const previous = process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL;
+    process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL = baseUrl;
+    t.after(() => {
+      if (previous === undefined) delete process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL;
+      else process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL = previous;
+      closeResponsesWebSockets();
+    });
+    t.mock.timers.enable({ apis: ["setTimeout"], now: 0 });
+    const waits = [1000, 2250, 4500];
+    const scheduled = waits.map(() => Promise.withResolvers<void>());
+    const ctl = new AbortController();
+    let sample = 0, creates = 0, gets = 0, cancels = 0;
+    resetHost(() => {
+      scheduled[sample]!.resolve();
+      return waits[sample++]!;
+    });
+    const stream = createOpenAIApiProvider().streamSimple(model(baseUrl), context, {
+      transport: "sse", apiKey: "fixture", signal: ctl.signal, maxRetries: 0,
+      onPayload: (payload: any) => ({ ...payload, store: true }),
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        if (request.method === "GET") {
+          gets++;
+          assert.ok(request.headers.has("x-responses-operation"));
+          throw new TypeError("fetch failed");
+        }
+        if (request.url.endsWith("/cancel")) {
+          cancels++;
+          return new Response(null);
+        }
+        creates++;
+        const prefix = responseEvents("resp_fixture", "partial").slice(0, 3);
+        return new Response(prefix.map(e => `data: ${JSON.stringify(e)}\n\n`).join(""), { headers: {
+          "content-type": "text/event-stream", "x-responses-retention": "v1; grace=300", "x-responses-operation": "A".repeat(43),
+        } });
+      },
+    });
+    for (const [index, ms] of waits.entries()) {
+      await scheduled[index]!.promise;
+      t.mock.timers.tick(ms - 1);
+      await Promise.resolve();
+      assert.equal(gets, index);
+      if (mode !== "exhaust") {
+        ctl.abort(new DOMException(mode, mode === "deadline" ? "TimeoutError" : "AbortError"));
+        break;
+      }
+      t.mock.timers.tick(1);
+    }
+    const output = await stream.result();
+    assert.equal(output.stopReason, mode === "exhaust" ? "error" : "aborted");
+    assert.deepEqual([creates, gets, cancels], mode === "exhaust" ? [1, 3, 0] : [1, 0, 1]);
+    assert.deepEqual(host.networkRetryCalls, [1000, 2000, 4000].slice(0, mode === "exhaust" ? 3 : 1).map(baseMs => ({ baseMs, maxMs: baseMs + 500 })));
+  });
+}
+
 test("plugin fallback jitter uses 1/2/4 second bases bounded by 500 ms", async (context) => {
   context.mock.timers.enable({ apis: ["setTimeout"], now: 0 });
   context.mock.method(Math, "random", () => 0.999999);
