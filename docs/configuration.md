@@ -10,6 +10,12 @@ provider refresh: `/login`, interactive background refresh, or
 `pi --refresh --list-models`. Which models are registered is described in
 [model metadata](model-metadata.md#upstream-catalog-and-registration).
 
+Set `OPENAI_API_EXTENSION_UNCONDITIONAL_CATALOG_REFRESH=1` before starting Pi
+if a gateway mishandles conditional requests. Online refreshes then omit
+`If-None-Match` and compile each successful 200 response. Offline startup still
+uses only a compatible snapshot. An authorization denial still removes cached
+rows. Unset the variable and restart Pi to restore conditional refresh.
+
 ## Credentials
 
 ### `/login` (recommended)

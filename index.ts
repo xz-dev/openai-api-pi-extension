@@ -4,6 +4,7 @@
  * Configuration (environment values override stored fields independently):
  * - /login openai-api-extension
  * - OPENAI_API_EXTENSION_BASE_URL / OPENAI_API_EXTENSION_API_KEY
+ * - OPENAI_API_EXTENSION_UNCONDITIONAL_CATALOG_REFRESH=1 skips HTTP validators, not scoped offline restore.
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -887,6 +888,7 @@ export function createOpenAIApiProvider(
   proxySnapshot?: PluginProxySnapshot,
   footer?: RequestFooter,
 ): Provider<"openai-responses"> {
+  const unconditionalCatalogRefresh = process.env.OPENAI_API_EXTENSION_UNCONDITIONAL_CATALOG_REFRESH === "1";
   let models = initialModels;
   let initialModelsPublished = false;
   let offlineRestore: AbortSignal | undefined;
@@ -1163,7 +1165,7 @@ export function createOpenAIApiProvider(
       }
       if (!context.allowNetwork || context.signal.aborted || !baseUrl || !apiKey || !scope || !inputs) return;
       if (scopedRestore) requireCurrent();
-      const validator = scopedRestore ? context.stored?.etag : undefined;
+      const validator = scopedRestore && !unconditionalCatalogRefresh ? context.stored?.etag : undefined;
       const shared = shareCatalog(`${scope}\0${validator ?? ""}\0${scopedRestore ? "warm" : "cold"}`, scopedRestore, context.signal, (signal, metrics) =>
         fetchEnrichedCatalog(baseUrl, apiKey, signal, metadataDeps, proxySnapshot, validator, metrics, inputs));
       const validation = shared.result.then(async (loaded) => {
@@ -1201,7 +1203,7 @@ export function createOpenAIApiProvider(
           ...shared.metrics, scope, at: shared.started, totalMs: Date.now() - shared.started,
           outcome: fallback ? "cached" : "unavailable", source: fallback ? "snapshot" : "none",
           checkedAt: fallback ? context.stored?.checkedAt : undefined, count: fallback ? models.length : 0,
-          etag: fallback && Boolean(validator), configError: configError ? "invalid local metadata" : undefined,
+          etag: fallback && Boolean(context.stored?.etag), configError: configError ? "invalid local metadata" : undefined,
           failure: configError ? undefined : catalogFailure(error),
         });
         if (denied) {

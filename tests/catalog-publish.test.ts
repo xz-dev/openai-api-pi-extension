@@ -288,3 +288,57 @@ test("local rule changes invalidate both offline rows and validators, even durin
   assert.equal(saved.length, 5);
   assert.deepEqual(provider.getModels().map(m => m.id), ["a"]);
 });
+
+test("unconditional catalog refresh keeps scoped offline rows but compiles every online 200", async (t) => {
+  const original = process.env.OPENAI_API_EXTENSION_UNCONDITIONAL_CATALOG_REFRESH;
+  process.env.OPENAI_API_EXTENSION_UNCONDITIONAL_CATALOG_REFRESH = "1";
+  t.after(() => {
+    if (original === undefined) delete process.env.OPENAI_API_EXTENSION_UNCONDITIONAL_CATALOG_REFRESH;
+    else process.env.OPENAI_API_EXTENSION_UNCONDITIONAL_CATALOG_REFRESH = original;
+  });
+  const requests: (string | undefined)[] = [];
+  let denied = false;
+  const server = await listen((req, res) => {
+    assert.equal(req.method, "GET");
+    requests.push(req.headers["if-none-match"]);
+    if (denied) return res.writeHead(404).end();
+    if (req.headers["if-none-match"]) return res.writeHead(304).end();
+    res.writeHead(200, { etag: '"tag"' }).end(catalog("allowed"));
+  });
+  t.after(server.close);
+  let compiles = 0;
+  const provider = createOpenAIApiProvider([], undefined, undefined, undefined, undefined, {
+    loadTables: async () => {
+      compiles++;
+      return { modelsDev: undefined, modelparams: undefined, degraded: [] };
+    },
+  });
+  let saved: { models: readonly GatewayModel[]; checkedAt: number; scope: string; etag?: string } | undefined;
+  const refresh = (allowNetwork: boolean, key = "test-key") => provider.refreshModels!({
+    credential: { type: "api_key", key, env: { OPENAI_API_EXTENSION_BASE_URL: server.baseUrl } },
+    force: allowNetwork, allowNetwork, signal: AbortSignal.timeout(5000), stored: saved,
+    publish: async (p: { persist?: typeof saved | null; update(): void }) => {
+      if (p.persist !== undefined) saved = p.persist ?? undefined;
+      p.update();
+      return true;
+    },
+  });
+  await refresh(true);
+  assert.equal(saved?.etag, '"tag"');
+  await refresh(false, "rotated");
+  assert.deepEqual(provider.getModels(), []);
+  await refresh(false);
+  assert.deepEqual(provider.getModels().map(m => m.id), ["allowed"]);
+  assert.equal(requests.length, 1);
+  await refresh(true);
+  assert.deepEqual(requests, [undefined, undefined]);
+  assert.equal(compiles, 2);
+  denied = true;
+  await assert.rejects(refresh(true), /HTTP 404/);
+  assert.deepEqual(provider.getModels(), []);
+  assert.equal(saved, undefined);
+  await refresh(false);
+  assert.deepEqual(provider.getModels(), []);
+  assert.deepEqual(requests, [undefined, undefined, undefined]);
+  assert.equal(compiles, 2);
+});
