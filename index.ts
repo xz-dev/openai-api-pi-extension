@@ -1103,17 +1103,32 @@ export function createOpenAIApiProvider(
         catalogStatus.delete(provider);
         throw new Error("Local model metadata changed during refresh");
       };
+      const publishCatalog = async (persist: ModelsStoreEntry, update: () => void) => {
+        const generation = refreshGeneration;
+        let changed = false;
+        const published = await context.publish({ persist, update: () => {
+          if (generation !== refreshGeneration || context.signal.aborted) return;
+          if (stillCurrent()) update();
+          else changed = true;
+        } });
+        if (published === false || generation !== refreshGeneration || context.signal.aborted) return false;
+        if (changed) {
+          // Pi writes before update(). Restore the original entry through the same generation fence.
+          models = [];
+          catalogStatus.delete(provider);
+          await context.publish({ persist: context.stored ?? null, update: () => {} });
+          throw new Error("Local model metadata changed during refresh");
+        }
+        return true;
+      };
       if (validatedLogin?.scope !== scope) validatedLogin = undefined;
       if (validatedLogin) {
         const validated = validatedLogin;
-        if (!(await context.publish({
-          persist: catalogRecord(validated.models, validated.checkedAt, validated.scope, validated.etag),
-          update: () => {
-            requireCurrent();
-            models = validated.models;
-            if (!context.allowNetwork) offlineRestore = context.signal;
-            validatedLogin = undefined;
-          },
+        const record = catalogRecord(validated.models, validated.checkedAt, validated.scope, validated.etag);
+        if (!(await publishCatalog(record, () => {
+          models = validated.models;
+          if (!context.allowNetwork) offlineRestore = context.signal;
+          validatedLogin = undefined;
         }))) return;
       } else if (initialModels.length > 0 && !initialModelsPublished) {
         if (!(await context.publish({
@@ -1125,7 +1140,7 @@ export function createOpenAIApiProvider(
         }))) return;
       } else if (initialModels.length === 0) {
         const stored = context.stored as (ModelsStoreEntry & { scope?: string }) | undefined;
-        if (scope && stored?.scope === scope && Array.isArray(stored.models) &&
+        if (!proxySnapshot?.error && scope && stored?.scope === scope && Array.isArray(stored.models) &&
             stored.models.every((model): model is GatewayModel => model?.provider === PROVIDER && model.api === "openai-responses")) {
           restored = stored.models;
           scopedRestore = true;
@@ -1167,16 +1182,9 @@ export function createOpenAIApiProvider(
         shared.metrics.stage = "publish";
         requireCurrent();
         const checkedAt = Date.now();
-        const published = await context.publish({
-          persist: catalogRecord(refreshed, checkedAt, scope, etag),
-          update: () => {
-            if (shared.generation !== refreshGeneration || context.signal.aborted) return;
-            // Pi queues the store write before this callback. The stored scope protects the next restore.
-            requireCurrent();
-            models = refreshed;
-          },
-        });
-        if (published === false || shared.generation !== refreshGeneration || context.signal.aborted) return;
+        const record = catalogRecord(refreshed, checkedAt, scope, etag);
+        if (!(await publishCatalog(record, () => { models = refreshed; }))) return;
+        if (shared.generation !== refreshGeneration || context.signal.aborted) return;
         catalogStatus.set(provider, {
           ...shared.metrics, scope, stage: "complete", source: loaded === null ? "snapshot" : "network",
           outcome: loaded === null ? "304" : "200", at: shared.started, checkedAt, count: refreshed.length,
