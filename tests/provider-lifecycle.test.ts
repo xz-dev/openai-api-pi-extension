@@ -125,6 +125,10 @@ test("API-key login uses secret prompt, validates, and logout removes the whole 
   await models.logout(PROVIDER);
   assert.equal(await credentials.read(PROVIDER), undefined);
   assert.equal(await models.getAuth(PROVIDER), undefined);
+  // ModelRuntime synchronizes credentials with an offline refresh after logout.
+  await models.refresh({ allowNetwork: false, providers: [PROVIDER] });
+  assert.equal(models.getModel(PROVIDER, "login-model"), undefined);
+  assert.equal(gatewayServer.requests.length, 1);
 });
 
 test("host convergence persists initial provider models without another network request", async () => {

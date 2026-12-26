@@ -6,7 +6,7 @@
  * - OPENAI_API_EXTENSION_BASE_URL / OPENAI_API_EXTENSION_API_KEY
  */
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   getAgentDir,
@@ -32,7 +32,8 @@ import { openAIResponsesApi } from "@earendil-works/pi-ai/compat";
 import { createEnvironmentProxyFetch } from "pi-extension-utils/transport";
 import { adoptResponseAncestry, checkpointCandidate, checkpointsEnabled, encodeCheckpointOutput, responseAncestry, type CheckpointOptions,
   type ResponseAncestryState } from "./src/checkpoint-adapter.ts";
-import { compileCatalogInWorker } from "./src/metadata-compile.ts";
+import { compileCatalogInWorker, type CompileDeps } from "./src/metadata-compile.ts";
+import { selectDataSource } from "./src/metadata-packages.ts";
 import {
   externalFields,
   fieldIsMissing,
@@ -122,20 +123,44 @@ function isAbortError(error: unknown, signal?: AbortSignal): boolean {
   return Boolean(signal?.aborted) || (error instanceof Error && error.name === "AbortError");
 }
 
-/** Normalizes a user-supplied base URL: trims, strips trailing slashes, http(s) only. */
-export function catalogScope(baseUrl: string, apiKey: string, clientVersion = VERSION): string {
-  return createHash("sha256").update(`${clientVersion}\0${baseUrl}\0${apiKey}`).digest("hex").slice(0, 16);
+function catalogUrl(baseUrl: string, clientVersion: string) {
+  const url = new URL(`${baseUrl}/models`);
+  url.searchParams.set("client_version", clientVersion);
+  return url;
+}
+
+function catalogInputs(deps?: CompileDeps) {
+  return { text: readPluginConfig(), source: selectDataSource({ agentDir: deps?.agentDir ?? getAgentDir() }) };
+}
+
+/** Bump the projection revision when mapping a gateway row to a Pi model changes. */
+export function catalogScope(baseUrl: string, apiKey: string, clientVersion = VERSION, inputs = catalogInputs()): string {
+  const { text, source } = inputs;
+  return createHash("sha256").update(JSON.stringify([
+    PROVIDER, "openai-responses/v1", catalogUrl(baseUrl, clientVersion).href, apiKey, text,
+    source.source, source.generation, source.modelsDev?.version, source.modelparams?.version,
+  ])).digest("hex");
+}
+
+function currentCatalogScope(baseUrl: string, apiKey: string, deps?: CompileDeps): string | undefined {
+  try {
+    return catalogScope(baseUrl, apiKey, VERSION, catalogInputs(deps));
+  } catch {
+    // An unreadable projection cannot authorize fallback or diagnostics.
+    return undefined;
+  }
 }
 
 function isCatalogDenial(error: unknown): boolean {
   const message = error instanceof Error ? error.message : "";
-  return /\bHTTP 401\b/.test(message) || /\bHTTP 403\b/.test(message) || message === "Model discovery failed: HTTP 404";
+  return /^Model discovery failed: HTTP (?:401|403)\b/.test(message) || message === "Model discovery failed: HTTP 404";
 }
 
 function catalogRecord(models: readonly GatewayModel[], checkedAt: number, scope: string, etag?: string): ModelsStoreEntry {
   return { models, checkedAt, ...(etag ? { etag } : {}), scope } as ModelsStoreEntry;
 }
 
+/** Normalizes a user-supplied base URL: trims, strips trailing slashes, http(s) only. */
 export function normalizeBaseUrl(raw: string | undefined): string | undefined {
   const value = raw?.trim().replace(/\/+$/, "");
   if (!value) return undefined;
@@ -304,9 +329,9 @@ function firstString(...values: unknown[]): string | undefined {
 
 type PluginProxySnapshot = Readonly<{ proxyCa?: string } & ({ fixedProxy?: string; error?: never } | { error: string; fixedProxy?: never })>;
 
-async function readPluginConfig(): Promise<string | undefined> {
+function readPluginConfig(): string | undefined {
   try {
-    return await readFile(join(getAgentDir(), PLUGIN_CONFIG_FILE), "utf8");
+    return readFileSync(join(getAgentDir(), PLUGIN_CONFIG_FILE), "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw new MetadataConfigError(PLUGIN_CONFIG_FILE, "could not read configuration file");
@@ -315,7 +340,7 @@ async function readPluginConfig(): Promise<string | undefined> {
 
 async function readPluginProxySnapshot(): Promise<PluginProxySnapshot> {
   try {
-    return await loadProxyConfig(await readPluginConfig(), getAgentDir());
+    return await loadProxyConfig(readPluginConfig(), getAgentDir());
   } catch (error) {
     const reason = error instanceof MetadataConfigError ? error.message : "could not determine proxy configuration";
     return { error: `Proxy configuration: ${reason}` };
@@ -415,11 +440,11 @@ export async function fetchCatalog(
   if (proxySnapshot?.error) throw new Error(proxySnapshot.error);
   const fixedProxy = proxySnapshot?.fixedProxy;
   const send = fixedProxy === undefined ? fetch : createEnvironmentProxyFetch(fetch, undefined, fixedProxy, proxySnapshot?.proxyCa);
-  const url = new URL(`${baseUrl}/models`);
-  url.searchParams.set("client_version", VERSION);
+  const url = catalogUrl(baseUrl, VERSION);
   const started = Date.now();
   const response = await send(url, {
     headers: { Authorization: `Bearer ${apiKey}`, ...(validator ? { "If-None-Match": validator } : {}) },
+    redirect: "error",
     signal,
   }).catch((error) => {
     if (fixedProxy === undefined) throw error;
@@ -438,7 +463,11 @@ export async function fetchCatalog(
     if (metrics) metrics.encodedBytes = 0;
     return null;
   }
-  if (!response.ok) {
+  if (response.status !== 200) {
+    if (response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`Model discovery failed: HTTP ${response.status}`);
+    }
     // A proxy response may echo authentication information.
     if (fixedProxy !== undefined) throw new Error(`Model discovery failed: HTTP ${response.status}`);
     const body = (await response.text().catch(() => "")).replace(/\s+/g, " ").trim().slice(0, 160);
@@ -553,9 +582,10 @@ export async function enrichCatalog(
   entries: readonly unknown[],
   baseUrl: string,
   signal: AbortSignal | undefined,
-  deps?: Parameters<typeof compileCatalogInWorker>[2],
+  deps?: CompileDeps,
+  inputs = catalogInputs(deps),
 ): Promise<CatalogEnrichment> {
-  const config = parsePluginMetadataConfig(await readPluginConfig(), { recordSources: PI_RECORD_SOURCES });
+  const config = parsePluginMetadataConfig(inputs.text, { recordSources: PI_RECORD_SOURCES });
   // Validate identity and filter non-chat entries first so an embedding
   // model's conflicting creator can't block chat-model compilation.
   const chatEntries: { entry: unknown; id: string }[] = [];
@@ -573,7 +603,7 @@ export async function enrichCatalog(
   // Worker and their upstream rows are never read.
   const selection = selectModels(config, chatEntries.map((item) => item.id));
   signal?.throwIfAborted();
-  const compiled = (await compileCatalogInWorker(config, selection.kept, deps, signal)).catalog;
+  const compiled = (await compileCatalogInWorker(config, selection.kept, deps, signal, inputs.source)).catalog;
   return mapCompiledCatalog(entries, baseUrl, compiled, selection);
 }
 
@@ -713,12 +743,13 @@ export async function fetchEnrichedCatalog(
   proxySnapshot?: PluginProxySnapshot,
   validator?: string,
   metrics?: FetchMetrics,
+  inputs = catalogInputs(deps),
 ): Promise<(CatalogEnrichment & { etag?: string }) | null> {
   const fetched = await fetchCatalog(baseUrl, apiKey, signal, proxySnapshot, validator, metrics);
   if (fetched === null) return null;
   if (metrics) metrics.stage = "compile";
   const compileStarted = Date.now();
-  const enriched = await enrichCatalog(fetched.entries, baseUrl, signal, deps);
+  const enriched = await enrichCatalog(fetched.entries, baseUrl, signal, deps, inputs);
   if (metrics) metrics.compileMs = Date.now() - compileStarted;
   return { ...enriched, ...(fetched.etag ? { etag: fetched.etag } : {}) };
 }
@@ -750,7 +781,7 @@ async function resolveConnection(
 }
 
 function apiKeyAuth(
-  onValidated: (baseUrl: string, apiKey: string, models: readonly GatewayModel[]) => void,
+  onValidated: (scope: string, models: readonly GatewayModel[], etag?: string) => void,
   deps?: Parameters<typeof compileCatalogInWorker>[2],
   proxySnapshot?: PluginProxySnapshot,
 ): ApiKeyAuth {
@@ -779,10 +810,11 @@ function apiKeyAuth(
       });
       if (!fetched) throw new Error(formatPluginOutput("Model discovery returned 304 without a local catalog"));
       try {
-        const { models, notes, warnings } = await enrichCatalog(fetched.entries, baseUrl, interaction.signal, deps);
+        const inputs = catalogInputs(deps);
+        const { models, notes, warnings } = await enrichCatalog(fetched.entries, baseUrl, interaction.signal, deps, inputs);
         // A cancelled login must not publish the catalogue it fetched.
         interaction.signal.throwIfAborted();
-        onValidated(baseUrl, apiKey, models);
+        onValidated(catalogScope(baseUrl, apiKey, VERSION, inputs), models, fetched.etag);
         for (const note of notes) interaction.notify({ type: "info", message: formatPluginOutput(`Metadata: ${note}`, [apiKey]) });
         for (const warning of warnings) {
           interaction.notify({ type: "info", message: formatPluginOutput(`Metadata warning: ${warning}`, [apiKey]) });
@@ -921,7 +953,7 @@ export function createOpenAIApiProvider(
     return { generation: current.generation, result, metrics: current.metrics, started: current.started };
   };
   let validatedLogin:
-    | { baseUrl: string; apiKey: string; models: readonly GatewayModel[]; checkedAt: number }
+    | { scope: string; models: readonly GatewayModel[]; checkedAt: number; etag?: string }
     | undefined;
   const api = openAIResponsesApi();
   const apiCapabilities = api as typeof api & {
@@ -1037,24 +1069,36 @@ export function createOpenAIApiProvider(
     id: PROVIDER,
     name: PROVIDER_NAME,
     auth: {
-      apiKey: apiKeyAuth((baseUrl, apiKey, validatedModels) => {
-        validatedLogin = { baseUrl, apiKey, models: validatedModels, checkedAt: Date.now() };
+      apiKey: apiKeyAuth((scope, validatedModels, etag) => {
+        validatedLogin = { scope, models: validatedModels, checkedAt: Date.now(), etag };
       }, metadataDeps, proxySnapshot),
     },
     getModels: () => models,
     refreshModels: async (context: RefreshModelsContext) => {
       let restored: readonly GatewayModel[] | undefined;
       let scopedRestore = false;
+      // Pi's offline phase runs before auth resolution, with only the stored credential.
+      const credential = context.credential?.type === "api_key" ? context.credential : undefined;
+      const connection = context.allowNetwork ? undefined : await resolveConnection(
+        { env: async (name) => process.env[name] }, credential, context.signal,
+      );
+      const baseUrl = context.allowNetwork ? credentialBaseUrl(credential) : connection?.baseUrl;
+      const apiKey = context.allowNetwork ? credential?.key : connection?.apiKey;
+      let inputs: ReturnType<typeof catalogInputs> | undefined;
+      try {
+        if (baseUrl && apiKey) inputs = catalogInputs(metadataDeps);
+      } catch (error) {
+        validatedLogin = undefined;
+        catalogStatus.delete(provider);
+        await context.publish({ update: () => { models = []; } });
+        throw error;
+      }
+      const scope = baseUrl && apiKey && inputs ? catalogScope(baseUrl, apiKey, VERSION, inputs) : undefined;
+      if (validatedLogin?.scope !== scope) validatedLogin = undefined;
       if (validatedLogin) {
         const validated = validatedLogin;
-        const matchesCredential =
-          context.credential?.type === "api_key" &&
-          context.credential.key === validated.apiKey &&
-          credentialBaseUrl(context.credential) === validated.baseUrl;
-        if (!matchesCredential) {
-          validatedLogin = undefined;
-        } else if (!(await context.publish({
-          persist: catalogRecord(validated.models, validated.checkedAt, catalogScope(validated.baseUrl, validated.apiKey)),
+        if (!(await context.publish({
+          persist: catalogRecord(validated.models, validated.checkedAt, validated.scope, validated.etag),
           update: () => {
             models = validated.models;
             if (!context.allowNetwork) offlineRestore = context.signal;
@@ -1070,23 +1114,15 @@ export function createOpenAIApiProvider(
           },
         }))) return;
       } else if (initialModels.length === 0) {
-        // Pi's offline phase runs before auth resolution, with only the stored credential.
-        const credential = context.credential?.type === "api_key" ? context.credential : undefined;
-        const connection = context.allowNetwork ? undefined : await resolveConnection(
-          { env: async (name) => process.env[name] }, credential, context.signal,
-        );
-        const baseUrl = context.allowNetwork ? credentialBaseUrl(credential) : connection?.baseUrl;
-        const apiKey = context.allowNetwork ? credential?.key : connection?.apiKey;
-        const scope = baseUrl && apiKey ? catalogScope(baseUrl, apiKey) : undefined;
         const stored = context.stored as (ModelsStoreEntry & { scope?: string }) | undefined;
-        if (scope && stored?.scope === scope && Array.isArray(stored.models) && stored.models.length &&
+        if (scope && stored?.scope === scope && Array.isArray(stored.models) &&
             stored.models.every((model): model is GatewayModel => model?.provider === PROVIDER && model.api === "openai-responses")) {
           restored = stored.models;
           scopedRestore = true;
         } else if (models.length) {
           if (!(await context.publish({ update: () => { models = []; } }))) return;
         }
-        if (restored && restored.length > 0) {
+        if (restored) {
           if (!(await context.publish({ update: () => { models = restored!; } }))) return;
           if (scope && catalogStatus.get(provider)?.scope !== scope) {
             catalogStatus.set(provider, { ...newMetrics(), source: "snapshot", stage: "offline", scope,
@@ -1104,14 +1140,11 @@ export function createOpenAIApiProvider(
           }
         }
       }
-      if (!context.allowNetwork || context.signal.aborted || context.credential?.type !== "api_key") return;
-      const baseUrl = credentialBaseUrl(context.credential);
-      const apiKey = context.credential.key;
-      if (!baseUrl || !apiKey) return;
+      if (!context.allowNetwork || context.signal.aborted || !baseUrl || !apiKey || !scope || !inputs) return;
       const validator = scopedRestore ? context.stored?.etag : undefined;
-      const scope = catalogScope(baseUrl, apiKey);
       const shared = shareCatalog(`${scope}\0${validator ?? ""}\0${scopedRestore ? "warm" : "cold"}`, scopedRestore, context.signal, (signal, metrics) =>
-        fetchEnrichedCatalog(baseUrl, apiKey, signal, metadataDeps, proxySnapshot, validator, metrics));
+        fetchEnrichedCatalog(baseUrl, apiKey, signal, metadataDeps, proxySnapshot, validator, metrics, inputs));
+      const stillCurrent = () => scope === currentCatalogScope(baseUrl, apiKey, metadataDeps);
       const validation = shared.result.then(async (loaded) => {
         if (context.signal.aborted || shared.generation !== refreshGeneration) return;
         const refreshed = loaded?.models ?? restored;
@@ -1122,10 +1155,11 @@ export function createOpenAIApiProvider(
         // Report only after the publish is accepted: an aborted or superseded
         // refresh must not surface notes for a catalog that never went live.
         shared.metrics.stage = "publish";
+        if (!stillCurrent()) throw new Error("Local model metadata changed during refresh");
         const checkedAt = Date.now();
         const published = await context.publish({
           persist: catalogRecord(refreshed, checkedAt, scope, etag),
-          update: () => { models = refreshed; },
+          update: () => { if (shared.generation === refreshGeneration && !context.signal.aborted) models = refreshed; },
         });
         if (published === false || shared.generation !== refreshGeneration || context.signal.aborted) return;
         catalogStatus.set(provider, {
@@ -1142,7 +1176,8 @@ export function createOpenAIApiProvider(
         if (shared.generation !== refreshGeneration) return;
         const denied = !context.signal.aborted && isCatalogDenial(error);
         const configError = error instanceof MetadataConfigError;
-        const fallback = !denied && scopedRestore;
+        const fallback = !denied && scopedRestore && stillCurrent();
+        if (!denied && scopedRestore && !fallback) models = [];
         catalogStatus.set(provider, {
           ...shared.metrics, scope, at: shared.started, totalMs: Date.now() - shared.started,
           outcome: fallback ? "cached" : "unavailable", source: fallback ? "snapshot" : "none",
@@ -1160,7 +1195,8 @@ export function createOpenAIApiProvider(
         }
         if (!isAbortError(error, context.signal)) {
           try {
-            onCatalogError?.(errorMessage(error).split(apiKey).join("[REDACTED]"));
+            const reason = errorMessage(error).split(apiKey).join("[REDACTED]");
+            onCatalogError?.(reason.match(/^Model discovery failed: HTTP \d{3}\b/)?.[0] ?? reason);
           } catch {
             /* reporter must not mask the catalog error */
           }
@@ -1279,7 +1315,8 @@ export default async function (pi: ExtensionAPI, dependencies: {
         ].join("\n"), "error", [apiKey]);
         return;
       }
-      const status = readCatalogStatus(provider, catalogScope(baseUrl, apiKey));
+      const scope = currentCatalogScope(baseUrl, apiKey, dependencies.metadataCompile);
+      const status = scope ? readCatalogStatus(provider, scope) : { outcome: "unavailable" as const };
       const configError = "configError" in status ? status.configError : undefined;
       const failure = "failure" in status ? status.failure : undefined;
       const connected = Boolean(configError) || status.outcome === "200" || status.outcome === "304";
@@ -1316,7 +1353,7 @@ export default async function (pi: ExtensionAPI, dependencies: {
         const fetched = await fetchCatalog(baseUrl, apiKey, AbortSignal.timeout(CONNECTION_TIMEOUT_MS), proxySnapshot);
         if (!fetched) throw new Error("Model discovery returned 304 without a local catalog");
         const entries = fetched.entries;
-        const config = parsePluginMetadataConfig(await readPluginConfig(), { recordSources: PI_RECORD_SOURCES });
+        const config = parsePluginMetadataConfig(readPluginConfig(), { recordSources: PI_RECORD_SOURCES });
         const publicIds = entries.flatMap((entry) => {
           if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return [];
           const row = entry as UpstreamModel;

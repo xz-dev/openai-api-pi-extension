@@ -11,7 +11,7 @@
  */
 import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { selectDataSource } from "./metadata-packages.ts";
+import { selectDataSource, type DataSelection } from "./metadata-packages.ts";
 import { fileURLToPath } from "node:url";
 import { neededSites, runCompileWorker, type CompileResult } from "./metadata-core.ts";
 import { matchRules } from "./metadata-glob.ts";
@@ -54,6 +54,7 @@ export async function compileCatalogInWorker(
   publicIds: readonly string[],
   deps?: CompileDeps,
   signal?: AbortSignal,
+  selected?: DataSelection,
 ): Promise<CompileResult> {
   signal?.throwIfAborted();
   const ruleMatches = matchRules(config, publicIds);
@@ -71,7 +72,7 @@ export async function compileCatalogInWorker(
   // Capture both paths and versions once: a concurrent activation cannot
   // mix generations within this Worker.
   const useFixture = deps?.tablesPath !== undefined;
-  const source = useFixture ? undefined : selectDataSource({ agentDir: deps?.agentDir ?? getAgentDir() });
+  const source = useFixture ? undefined : selected ?? selectDataSource({ agentDir: deps?.agentDir ?? getAgentDir() });
   const modelsDevDir = sites.has("models.dev") ? source?.modelsDev?.dir : undefined;
   const modelparamsDir = sites.has("modelparams.dev") ? source?.modelparams?.dir : undefined;
   if (!useFixture && sites.has("models.dev") && !modelsDevDir) {

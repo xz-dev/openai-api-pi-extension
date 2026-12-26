@@ -14,11 +14,12 @@ test("update command activates data then refreshes, queries and exports the same
   const originalOffline = process.env.PI_OFFLINE;
   process.env.PI_CODING_AGENT_DIR = agent;
   delete process.env.PI_OFFLINE;
-  const requests: string[] = [];
+  const validators: (string | undefined)[] = [];
   const server = createServer((req, res) => {
-    requests.push(req.url ?? "");
+    validators.push(req.headers["if-none-match"]);
     assert.equal(req.headers.authorization, "Bearer sk-integration-only");
-    res.writeHead(200, { "content-type": "application/json" });
+    if (req.headers["if-none-match"] === '"fixed"') return res.writeHead(304).end();
+    res.writeHead(200, { "content-type": "application/json", etag: '"fixed"' });
     res.end(JSON.stringify({ data: [{ id: "m", name: "Gateway Display", context_window: 64000 }] }));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -47,6 +48,7 @@ test("update command activates data then refreshes, queries and exports the same
   let provider: ReturnType<typeof createOpenAIApiProvider> | undefined;
   const notices: { message: string; type?: string }[] = [];
   let published: readonly { id: string; name: string; contextWindow: number }[] = [];
+  let stored: { models: typeof published; scope?: string } | undefined;
   let appendCalls = 0;
   try {
     await extension({
@@ -69,9 +71,12 @@ test("update command activates data then refreshes, queries and exports the same
           assert.equal(options.force, true);
           await provider!.refreshModels!({
             credential: { type: "api_key", key: "sk-integration-only", env: { OPENAI_API_EXTENSION_BASE_URL: baseUrl } },
-            signal: options.signal, allowNetwork: true,
+            signal: options.signal, allowNetwork: true, force: options.force, stored,
             publish: async (entry: { persist?: { models: typeof published }; update: () => void }) => {
-              if (entry.persist) published = entry.persist.models;
+              if (entry.persist) {
+                stored = entry.persist;
+                published = entry.persist.models;
+              }
               entry.update();
               return true;
             },
@@ -81,11 +86,20 @@ test("update command activates data then refreshes, queries and exports the same
       },
     };
     await handlers.get("session_start")?.({}, ctx as never);
+    const refresh = () => ctx.modelRegistry.refresh({ providers: ["openai-api-extension"], force: true,
+      signal: AbortSignal.timeout(5000), allowNetwork: true });
+    await refresh();
+    assert.equal(published[0]?.contextWindow, 64000);
+    const before = stored?.scope;
     await commands.get("provider-metadata")!.handler("update", ctx as never);
     assert.match(notices.at(-1)!.message, /Data packages updated.*model catalog refreshed/);
     assert.equal(published[0]?.contextWindow, 640000);
     assert.equal(published[0]?.id, "m");
     assert.equal(published[0]?.name, "Gateway Display");
+    assert.notEqual(stored?.scope, before);
+    await refresh();
+    assert.equal(published[0]?.contextWindow, 640000);
+    assert.deepEqual(validators, [undefined, undefined, '"fixed"']);
     await commands.get("provider-info")!.handler("", ctx as never);
     assert.match(notices.at(-1)!.message, /connected; API key valid/);
     await commands.get("provider-metadata")!.handler("", ctx as never);
@@ -99,7 +113,7 @@ test("update command activates data then refreshes, queries and exports the same
     assert.ok(notices.every((n) => !n.message.includes("sk-integration-only")));
     assert.equal(appendCalls, 0);
     assert.equal(runnerCalls.filter((args) => args[0] === "install").length, 1);
-    assert.equal(requests.length, 2, "only gateway catalog requests, no inference or registry HTTP");
+    assert.deepEqual(validators, [undefined, undefined, '"fixed"', undefined], "only export fetches after the last validation");
     rmSync(join(file, ".."), { recursive: true, force: true });
     await handlers.get("session_shutdown")?.({}, undefined as never);
   } finally {

@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
@@ -94,6 +97,10 @@ test("invalid JSON, a failed catalog entry and a partial body do not publish", a
       response.end('{"models":[{}]}');
     },
     (response: import("node:http").ServerResponse) => {
+      response.writeHead(206, { "content-type": "application/json" });
+      response.end(catalog("incomplete"));
+    },
+    (response: import("node:http").ServerResponse) => {
       response.writeHead(200, { "content-type": "application/json", "content-length": "100" });
       response.end("{");
     },
@@ -111,10 +118,12 @@ test("invalid JSON, a failed catalog entry and a partial body do not publish", a
   }
 });
 
-test("a late response from the previous scope does not replace the current catalog", async () => {
+test("a late response from the previous scope does not replace the current catalog", { timeout: 10000 }, async () => {
   let release: () => void = () => {};
   const gate = new Promise<void>((resolve) => { release = resolve; });
+  const started = Promise.withResolvers<void>();
   const first = await listen((_request, response) => {
+    started.resolve();
     void gate.then(() => {
       response.writeHead(200, { "content-type": "application/json", etag: '"late"' });
       response.end(catalog("late-model"));
@@ -137,7 +146,7 @@ test("a late response from the previous scope does not replace the current catal
       credential: { type: "api_key", key: "old-key", env: { OPENAI_API_EXTENSION_BASE_URL: first.baseUrl } },
       stored: storedFor(first.baseUrl, "old-key"), allowNetwork: true, force: true, signal: new AbortController().signal, publish,
     });
-    await new Promise((resolve) => setImmediate(resolve));
+    await started.promise;
     const current = provider.refreshModels!({
       credential: { type: "api_key", key: "new-key", env: { OPENAI_API_EXTENSION_BASE_URL: second.baseUrl } },
       stored: storedFor(second.baseUrl, "new-key"), allowNetwork: true, force: true, signal: new AbortController().signal, publish,
@@ -152,4 +161,89 @@ test("a late response from the previous scope does not replace the current catal
     first.close();
     second.close();
   }
+});
+
+test("local rule changes invalidate both offline rows and validators, even during compilation", { timeout: 10000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "catalog-rules-"));
+  const oldDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  t.after(() => {
+    if (oldDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = oldDir;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const select = (id: string) => writeFileSync(join(dir, "openai-api-extension.yaml"), `include_models: ["${id}"]\n`);
+  const validating = Promise.withResolvers<void>();
+  const confirm = Promise.withResolvers<void>();
+  t.after(confirm.resolve);
+  const validators: (string | undefined)[] = [];
+  const server = await listen((req, res) => {
+    validators.push(req.headers["if-none-match"]);
+    if (req.headers["if-none-match"] && validators.length === 6) {
+      validating.resolve();
+      void confirm.promise.then(() => res.writeHead(304).end());
+      return;
+    }
+    if (req.headers["if-none-match"]) return res.writeHead(304).end();
+    res.writeHead(200, { etag: '"unchanged"' });
+    res.end(JSON.stringify({ models: ["a", "b"].map(slug => ({ slug, context_window: 1000, max_tokens: 100 })) }));
+  });
+  t.after(server.close);
+  const compiling = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  t.after(resume.resolve);
+  let compiles = 0;
+  const provider = createOpenAIApiProvider([], undefined, undefined, undefined, undefined, {
+    loadTables: async () => {
+      if (++compiles === 3) {
+        compiling.resolve();
+        await resume.promise;
+      }
+      if (compiles === 5) throw new Error("fixture compile failure");
+      return { modelsDev: undefined, modelparams: undefined, degraded: [] };
+    },
+  });
+  const saved: { models: readonly GatewayModel[]; scope: string; etag?: string }[] = [];
+  const refresh = (allowNetwork = true) => provider.refreshModels!({
+    credential: { type: "api_key", key: "test-key", env: { OPENAI_API_EXTENSION_BASE_URL: server.baseUrl } },
+    force: true, allowNetwork, signal: AbortSignal.timeout(5000), stored: saved.at(-1),
+    publish: async (p: { persist?: typeof saved[number]; update(): void }) => {
+      if (p.persist) saved.push(p.persist);
+      p.update();
+      return true;
+    },
+  });
+  select("a");
+  await refresh();
+  assert.deepEqual(provider.getModels().map(m => m.id), ["a"]);
+  select("b");
+  await refresh(false);
+  assert.deepEqual(provider.getModels().map(m => m.id), []);
+  await refresh();
+  assert.deepEqual(provider.getModels().map(m => m.id), ["b"]);
+  await refresh();
+  assert.deepEqual(validators, [undefined, undefined, '"unchanged"']);
+  assert.equal(compiles, 2);
+  assert.notEqual(saved[0].scope, saved[1].scope);
+  select("a");
+  const late = refresh();
+  await compiling.promise;
+  select("b");
+  await refresh();
+  resume.resolve();
+  await late;
+  assert.equal(saved.length, 4);
+  assert.deepEqual(provider.getModels().map(m => m.id), ["b"]);
+  const pending = refresh();
+  await validating.promise;
+  select("a");
+  confirm.resolve();
+  await assert.rejects(pending, /metadata changed/);
+  assert.equal(saved.length, 4);
+  assert.deepEqual(provider.getModels(), []);
+  await refresh();
+  delete saved.at(-1)!.etag;
+  await assert.rejects(refresh(), /fixture compile failure/);
+  assert.equal(saved.length, 5);
+  assert.deepEqual(provider.getModels().map(m => m.id), ["a"]);
 });

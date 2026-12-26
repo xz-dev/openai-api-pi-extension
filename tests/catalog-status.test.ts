@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 
-import { createOpenAIApiProvider, formatCatalogStatus, readCatalogStatus } from "../index.ts";
+import extension, { createOpenAIApiProvider, formatCatalogStatus, readCatalogStatus } from "../index.ts";
 
 const KEY = "status-secret-key";
 
@@ -32,7 +32,28 @@ test("provider status records 304, 200, cached fallback and unavailable without 
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("no port");
   const baseUrl = `http://127.0.0.1:${address.port}/v1`;
-  const provider = createOpenAIApiProvider();
+  let provider!: ReturnType<typeof createOpenAIApiProvider>;
+  let info!: (args: string, ctx: never) => Promise<void>;
+  await extension({
+    on() {},
+    registerProvider(value: typeof provider) { provider = value; },
+    registerCommand(name: string, command: { handler: typeof info }) {
+      if (name === "provider-info") info = command.handler;
+    },
+  } as never, { metadataCommands: { automaticState: { started: true } } });
+  const render = async (apiKey = KEY) => {
+    let text = "";
+    const before = requests;
+    await info("", {
+      hasUI: true, cwd: process.cwd(), isProjectTrusted: () => false,
+      sessionManager: { getSessionId: () => "fixture" },
+      modelRegistry: { getProviderAuth: async () => ({ auth: { baseUrl, apiKey } }) },
+      ui: { notify(message: string) { text = message; } },
+    } as never);
+    assert.equal(requests, before);
+    assert.doesNotMatch(text, /private body|status-secret-key|privatePassword|catalog-status|visible/);
+    return text;
+  };
   const context: {
     stored?: { checkedAt?: number; etag?: string };
     credential: { type: "api_key"; key: string; env: Record<string, string> };
@@ -60,7 +81,7 @@ test("provider status records 304, 200, cached fallback and unavailable without 
   assert.equal(changed.count, 1);
   assert.equal(changed.etag, true);
   assert.equal(typeof changed.compileMs, "number");
-  assert.equal(formatCatalogStatus(changed).join("\n").includes(KEY), false);
+  assert.match(await render(), /Catalog: 200\nSource: network; stage: complete/);
   const afterChanged = requests;
 
   await provider.refreshModels!(context as never);
@@ -73,7 +94,7 @@ test("provider status records 304, 200, cached fallback and unavailable without 
   assert.match(formatCatalogStatus(cached).join("\n"), /Compile: skipped/);
   assert.equal(requests, afterChanged + 1);
   const persistedAt = context.stored?.checkedAt;
-  formatCatalogStatus(readCatalogStatus(provider));
+  assert.match(await render(), /Catalog: 304[\s\S]*Encoded bytes: 0[\s\S]*Compile: skipped/);
   assert.equal(requests, afterChanged + 1, "rendering the status probed the network");
 
   await assert.rejects(provider.refreshModels!(context as never));
@@ -86,7 +107,12 @@ test("provider status records 304, 200, cached fallback and unavailable without 
   assert.equal(fallback.source, "snapshot");
   assert.equal(fallback.stage, "headers");
   assert.doesNotMatch(JSON.stringify(fallback), /private body|status-secret-key|privatePassword|catalog-status/);
-  assert.equal(readCatalogStatus(provider, "other-scope").outcome, "unavailable");
+  assert.match(await render(), /Catalog: cached[\s\S]*stage: headers[\s\S]*Reason: HTTP 500/);
+  assert.match(await render("rotated"), /Catalog: unavailable\nModels: 0/);
+  context.credential.key = "rotated";
+  await assert.rejects(provider.refreshModels!(context as never), /HTTP 500/);
+  assert.match(await render("rotated"), /Catalog: unavailable[\s\S]*Last validation: unknown[\s\S]*Models: 0[\s\S]*Encoded bytes: unknown/);
+  assert.equal(readCatalogStatus(provider, fallback.scope).outcome, "unavailable");
   assert.equal(readCatalogStatus(createOpenAIApiProvider(), fallback.scope).outcome, "unavailable");
   } finally {
     server.close();

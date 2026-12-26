@@ -84,6 +84,34 @@ test("an unbound legacy entry is neither a fallback nor a source of validators",
   assert.deepEqual(server.headers, [undefined]);
 });
 
+test("rotating credentials or changing the route fails closed on a cold network error", async (t) => {
+  const server = await listen(503, "");
+  t.after(server.close);
+  const scope = catalogScope(server.baseUrl, "old-key");
+  for (const [endpoint, key] of [[server.baseUrl, "other-key"], [`${server.baseUrl}/other`, "old-key"]]) {
+    const next = call(endpoint, key, scope);
+    await assert.rejects(next.task, /HTTP 503/);
+    assert.deepEqual(next.provider.getModels(), []);
+    assert.deepEqual(next.persists, []);
+  }
+  assert.deepEqual(server.headers, [undefined, undefined]);
+});
+
+test("only the HTTP status can cause a denial, not error text reflecting another status", async (t) => {
+  const forbidden = await listen(403, "");
+  const transient = await listen(500, "previous HTTP 401");
+  t.after(forbidden.close);
+  t.after(transient.close);
+  const reject = call(forbidden.baseUrl, "test-key", catalogScope(forbidden.baseUrl, "test-key"));
+  await assert.rejects(reject.task, /HTTP 403/);
+  assert.deepEqual(reject.provider.getModels(), []);
+  assert.equal(reject.persists.at(-1), null);
+  const keep = call(transient.baseUrl, "test-key", catalogScope(transient.baseUrl, "test-key"));
+  await assert.rejects(keep.task, /HTTP 500/);
+  assert.deepEqual(keep.provider.getModels(), [stored]);
+  assert.equal(keep.persists.includes(null), false);
+});
+
 test("denial clears the snapshot and keeps the opaque HTTP 404 mapping", async () => {
   const denied = await listen(401, "token test-key");
   const opaque = await listen(404, "");
