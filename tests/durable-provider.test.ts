@@ -201,8 +201,14 @@ for (const method of ["stream", "streamSimple"] as const) {
     assert.equal(h.httpFrames.at(-1).previous_response_id, "caller");
     assert.deepEqual(h.httpFrames.at(-1).input, [input("delta")]);
     delete process.env.OPENAI_API_EXTENSION_CHECKPOINT_BASE_URL;
-    await turn(prefix, { transport: "sse" });
+    const saved = JSON.stringify(prefix);
+    const restored = JSON.parse(saved);
+    const afterRollback = await createOpenAIApiProvider()[method](h.model, { messages: restored },
+      { ...h.options, transport: "sse" }).result();
+    assert.equal(afterRollback.stopReason, "stop");
     assert.equal(h.httpFrames.at(-1).previous_response_id, undefined);
+    assert.deepEqual(h.httpFrames.at(-1).input, [input("one"), message(first.responseId), input("two")]);
+    assert.equal(JSON.stringify(restored), saved);
   });
 }
 
