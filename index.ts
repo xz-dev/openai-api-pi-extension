@@ -711,7 +711,7 @@ function credentialBaseUrl(credential: ApiKeyCredential | undefined): string | u
 }
 
 async function resolveConnection(
-  ctx: AuthContext,
+  ctx: Pick<AuthContext, "env">,
   credential: ApiKeyCredential | undefined,
   signal: AbortSignal,
 ): Promise<{ baseUrl: string; apiKey: string; source: string } | undefined> {
@@ -838,6 +838,7 @@ export function createOpenAIApiProvider(
 ): Provider<"openai-responses"> {
   let models = initialModels;
   let initialModelsPublished = false;
+  let offlineRestore: AbortSignal | undefined;
   let refreshGeneration = 0;
   type SharedCatalog = (CatalogEnrichment & { etag?: string }) | null;
   type CatalogJob = {
@@ -1034,6 +1035,7 @@ export function createOpenAIApiProvider(
           persist: catalogRecord(validated.models, validated.checkedAt, catalogScope(validated.baseUrl, validated.apiKey)),
           update: () => {
             models = validated.models;
+            if (!context.allowNetwork) offlineRestore = context.signal;
             validatedLogin = undefined;
           },
         }))) return;
@@ -1045,88 +1047,33 @@ export function createOpenAIApiProvider(
             initialModelsPublished = true;
           },
         }))) return;
-      } else if (initialModels.length === 0 && context.stored) {
-        const baseUrl = context.credential?.type === "api_key" ? credentialBaseUrl(context.credential) : undefined;
-        const apiKey = context.credential?.type === "api_key" ? context.credential.key : undefined;
-        const scope = baseUrl && apiKey ? catalogScope(baseUrl, apiKey) : undefined;
-        const storedScope = (context.stored as { scope?: string }).scope;
-        const candidates = context.stored.models.filter(
-          (model): model is GatewayModel => model.provider === PROVIDER && model.api === "openai-responses",
+      } else if (initialModels.length === 0) {
+        // Pi's offline phase runs before auth resolution, with only the stored credential.
+        const credential = context.credential?.type === "api_key" ? context.credential : undefined;
+        const connection = context.allowNetwork ? undefined : await resolveConnection(
+          { env: async (name) => process.env[name] }, credential, context.signal,
         );
-        const scopeMatches = Boolean(scope && storedScope === scope);
-        // A record with no scope is the pre-scope catalog. Restore it, but do not
-        // treat its validator as belonging to the current credential.
-        if ((scopeMatches || storedScope === undefined) && candidates.length > 0) {
-          restored = candidates;
-          scopedRestore = scopeMatches;
+        const baseUrl = context.allowNetwork ? credentialBaseUrl(credential) : connection?.baseUrl;
+        const apiKey = context.allowNetwork ? credential?.key : connection?.apiKey;
+        const scope = baseUrl && apiKey ? catalogScope(baseUrl, apiKey) : undefined;
+        const stored = context.stored as (ModelsStoreEntry & { scope?: string }) | undefined;
+        if (scope && stored?.scope === scope && Array.isArray(stored.models) && stored.models.length &&
+            stored.models.every((model): model is GatewayModel => model?.provider === PROVIDER && model.api === "openai-responses")) {
+          restored = stored.models;
+          scopedRestore = true;
+        } else if (models.length) {
+          if (!(await context.publish({ update: () => { models = []; } }))) return;
         }
         if (restored && restored.length > 0) {
           if (!(await context.publish({ update: () => { models = restored!; } }))) return;
         }
-        if (scopeMatches && restored && restored.length > 0 && context.force !== true) {
-          if (!context.allowNetwork || context.signal.aborted || context.credential?.type !== "api_key") return;
-          const baseUrl = credentialBaseUrl(context.credential);
-          const apiKey = context.credential.key;
-          if (!baseUrl || !apiKey) return;
-          if (proxySnapshot?.error) throw new Error(proxySnapshot.error);
-          const validator = context.stored?.etag;
-          const sink: MetricsSink = {};
-          const shared = shareCatalog(`${catalogScope(baseUrl, apiKey)}\0${validator ?? ""}\0warm`, true, context.signal, (signal) =>
-            fetchEnrichedCatalog(baseUrl, apiKey, signal, metadataDeps, proxySnapshot, validator, sink));
-          const quick = await Promise.race([
-            shared.result.then(
-              (value) => ({ state: "done" as const, value }),
-              (error: unknown) => ({ state: "error" as const, error }),
-            ),
-            new Promise<{ state: "open" }>((resolve) => setImmediate(() => resolve({ state: "open" }))),
-          ]);
-          if (quick.state === "open") {
-            void shared.result.then(async (result) => {
-              if (context.signal.aborted || shared.generation !== refreshGeneration) return;
-              const next = result ?? { models: restored, notes: [], warnings: [], etag: validator };
-              const published = await context.publish({
-                persist: catalogRecord(next.models, Date.now(), catalogScope(baseUrl, apiKey), next.etag),
-                update: () => { models = next.models; },
-              });
-              if (published === false) return;
-              const metrics = sink.value;
-              rememberCatalog({
-                outcome: result === null ? "304" : "200",
-                scope: catalogScope(baseUrl, apiKey), at: Date.now(), checkedAt: Date.now(),
-                count: next.models.length, etag: Boolean(next.etag),
-                encodedBytes: metrics?.encodedBytes ?? null, decodedBytes: metrics?.decodedBytes ?? null,
-                headersMs: metrics?.headersMs ?? null, bodyMs: metrics?.bodyMs ?? null,
-                compileMs: metrics?.compileMs ?? null, totalMs: metrics?.totalMs ?? null,
-              });
-              try { onCatalogNotes?.(next.notes, next.warnings); } catch { /* reporter must not mask the refresh */ }
-            }, async (error: unknown) => {
-              if (isCatalogDenial(error)) {
-                models = [];
-                try { await context.publish({ persist: null, update: () => { models = []; } }); } catch { /* deletion must not hide the denial */ }
-              }
-              if (isAbortError(error, context.signal)) return;
-              try { onCatalogError?.(errorMessage(error).split(apiKey).join("[REDACTED]")); } catch { /* reporter must not mask the catalog error */ }
-            });
-            return;
+        if (!context.allowNetwork) {
+          offlineRestore = restored ? context.signal : undefined;
+          if (catalogJob && (!scope || !catalogJob.key.startsWith(`${scope}\0`))) {
+            refreshGeneration++;
+            catalogJob.controller.abort();
+            catalogJob = undefined;
           }
-          if (quick.state === "error") throw quick.error;
-          const next = quick.value ?? { models: restored, notes: [], warnings: [], etag: validator };
-          const published = await context.publish({
-            persist: catalogRecord(next.models, Date.now(), catalogScope(baseUrl, apiKey), next.etag),
-            update: () => { models = next.models; },
-          });
-          if (published === false) return;
-          const metrics = sink.value;
-          rememberCatalog({
-            outcome: quick.value === null ? "304" : "200",
-            scope: catalogScope(baseUrl, apiKey), at: Date.now(), checkedAt: Date.now(),
-            count: next.models.length, etag: Boolean(next.etag),
-            encodedBytes: metrics?.encodedBytes ?? null, decodedBytes: metrics?.decodedBytes ?? null,
-            headersMs: metrics?.headersMs ?? null, bodyMs: metrics?.bodyMs ?? null,
-            compileMs: metrics?.compileMs ?? null, totalMs: metrics?.totalMs ?? null,
-          });
-          try { onCatalogNotes?.(next.notes, next.warnings); } catch { /* reporter must not mask the refresh */ }
-          return;
         }
       }
       if (!context.allowNetwork || context.signal.aborted || context.credential?.type !== "api_key") return;
@@ -1134,12 +1081,11 @@ export function createOpenAIApiProvider(
       const apiKey = context.credential.key;
       if (!baseUrl || !apiKey) return;
       const sink: MetricsSink = {};
-      try {
-        const validator = scopedRestore ? context.stored?.etag : undefined;
-        const warm = scopedRestore;
-        const shared = shareCatalog(`${catalogScope(baseUrl, apiKey)}\0${validator ?? ""}\0${warm ? "warm" : "cold"}`, warm, context.signal, (signal) =>
-          fetchEnrichedCatalog(baseUrl, apiKey, signal, metadataDeps, proxySnapshot, validator, sink));
-        const loaded = await shared.result;
+      const validator = scopedRestore ? context.stored?.etag : undefined;
+      const scope = catalogScope(baseUrl, apiKey);
+      const shared = shareCatalog(`${scope}\0${validator ?? ""}\0${scopedRestore ? "warm" : "cold"}`, scopedRestore, context.signal, (signal) =>
+        fetchEnrichedCatalog(baseUrl, apiKey, signal, metadataDeps, proxySnapshot, validator, sink));
+      const validation = shared.result.then(async (loaded) => {
         if (context.signal.aborted || shared.generation !== refreshGeneration) return;
         const refreshed = loaded?.models ?? restored;
         if (!refreshed) throw new Error("Model discovery returned 304 without a local catalog");
@@ -1148,16 +1094,16 @@ export function createOpenAIApiProvider(
         const etag = loaded === null ? validator : loaded.etag;
         // Report only after the publish is accepted: an aborted or superseded
         // refresh must not surface notes for a catalog that never went live.
+        const checkedAt = Date.now();
         const published = await context.publish({
-          persist: catalogRecord(refreshed, Date.now(), catalogScope(baseUrl, apiKey), etag),
+          persist: catalogRecord(refreshed, checkedAt, scope, etag),
           update: () => { models = refreshed; },
         });
-        if (published === false) return;
+        if (published === false || shared.generation !== refreshGeneration || context.signal.aborted) return;
         const metrics = sink.value;
-        const scope = catalogScope(baseUrl, apiKey);
         rememberCatalog({
           outcome: loaded === null ? "304" : "200",
-          scope, at: Date.now(), checkedAt: Date.now(), count: refreshed.length, etag: Boolean(etag),
+          scope, at: checkedAt, checkedAt, count: refreshed.length, etag: Boolean(etag),
           encodedBytes: metrics?.encodedBytes ?? null, decodedBytes: metrics?.decodedBytes ?? null,
           headersMs: metrics?.headersMs ?? null, bodyMs: metrics?.bodyMs ?? null,
           compileMs: metrics?.compileMs ?? null, totalMs: metrics?.totalMs ?? null,
@@ -1167,9 +1113,10 @@ export function createOpenAIApiProvider(
         } catch {
           /* reporter must not mask the refresh */
         }
-      } catch (error) {
+      }).catch(async (error: unknown) => {
+        if (shared.generation !== refreshGeneration) return;
         const metrics = sink.value;
-        const denied = isCatalogDenial(error);
+        const denied = !context.signal.aborted && isCatalogDenial(error);
         const configError = error instanceof MetadataConfigError;
         rememberCatalog({
           outcome: denied || models.length === 0 ? "unavailable" : "cached",
@@ -1198,7 +1145,14 @@ export function createOpenAIApiProvider(
           }
         }
         throw error;
+      });
+      // Pi already exposed the snapshot during the offline phase of this refresh.
+      // Only a one-phase warm listing needs to return before validation completes.
+      if (scopedRestore && !context.force && offlineRestore !== context.signal) {
+        void validation.catch(() => {});
+        return;
       }
+      await validation;
     },
     stream: (model, context, options) => responsesStream("stream", model, context, options),
     streamSimple: (model, context, options) => responsesStream("streamSimple", model, context, options),

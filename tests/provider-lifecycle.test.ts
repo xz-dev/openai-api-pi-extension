@@ -8,7 +8,7 @@ import {
   type AuthContext,
   type AuthPrompt,
 } from "@earendil-works/pi-ai";
-import { createOpenAIApiProvider } from "../index.ts";
+import { catalogScope, createOpenAIApiProvider } from "../index.ts";
 import { conflictingProxyEnv, listen, startHttpProxy } from "./fixtures/transport/loopback-proxy.ts";
 import { readJsonBody } from "./fixtures/wire-decode.ts";
 import { OUTPUT_PREFIX } from "../src/notification.ts";
@@ -43,6 +43,10 @@ async function gateway(modelId: string, expectedKey = "test-key", includeLimits 
   const address = server.address();
   assert.ok(address && typeof address === "object");
   return { baseUrl: `http://127.0.0.1:${address.port}/v1`, requests };
+}
+
+function snapshotBinding(baseUrl: string) {
+  return { scope: catalogScope(baseUrl, "test-key"), checkedAt: 10 };
 }
 
 function authContext(env: Record<string, string | undefined> = {}): AuthContext {
@@ -490,7 +494,7 @@ test("extension registration and offline restore do not make requests with a fix
   await credentials.modify(PROVIDER, async () => ({
     type: "api_key", key: "test-key", env: { [BASE_URL_ENV]: server.baseUrl },
   }));
-  await modelsStore.write(PROVIDER, { models: [{
+  await modelsStore.write(PROVIDER, { ...snapshotBinding(server.baseUrl), models: [{
     id: "stored-model", name: "stored-model", provider: PROVIDER, api: "openai-responses",
     baseUrl: server.baseUrl, reasoning: false, input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 64000, maxTokens: 8192,
@@ -513,7 +517,7 @@ test("invalid metadata config blocks the new catalog, keeps the old one, and is 
   await credentials.modify(PROVIDER, async () => ({
     type: "api_key", key: "test-key", env: { [BASE_URL_ENV]: gatewayServer.baseUrl },
   }));
-  await modelsStore.write(PROVIDER, { models: [{
+  await modelsStore.write(PROVIDER, { ...snapshotBinding(gatewayServer.baseUrl), models: [{
     id: "old-model", name: "old-model", provider: PROVIDER, api: "openai-responses",
     baseUrl: gatewayServer.baseUrl, reasoning: false, input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 64000, maxTokens: 8192,
@@ -616,7 +620,7 @@ test("cancelled login during enrichment never publishes or persists its catalog"
     key: "test-key",
     env: { [BASE_URL_ENV]: gatewayServer.baseUrl },
   }));
-  await modelsStore.write(PROVIDER, { models: [{
+  await modelsStore.write(PROVIDER, { ...snapshotBinding(gatewayServer.baseUrl), models: [{
     id: "old-model", name: "old-model", provider: PROVIDER, api: "openai-responses",
     baseUrl: gatewayServer.baseUrl, reasoning: false, input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 64000, maxTokens: 8192,
@@ -889,7 +893,7 @@ for (const { label, yaml, reason } of [
     await credentials.modify(PROVIDER, async () => ({
       type: "api_key", key: "test-key", env: { [BASE_URL_ENV]: server.baseUrl },
     }));
-    const stored = { models: [{
+    const stored = { ...snapshotBinding(server.baseUrl), models: [{
       id: "stored-model", name: "stored-model", provider: PROVIDER, api: "openai-responses" as const,
       baseUrl: server.baseUrl, reasoning: false, input: ["text"] as ("text" | "image")[],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 64000, maxTokens: 8192,

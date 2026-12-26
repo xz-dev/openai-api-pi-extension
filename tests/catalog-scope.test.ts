@@ -72,6 +72,18 @@ test("logout and a mismatched scope do not restore the snapshot or send its vali
   }
 });
 
+test("an unbound legacy entry is neither a fallback nor a source of validators", async (t) => {
+  const server = await listen(503, "");
+  t.after(server.close);
+  const offline = call(server.baseUrl, undefined, undefined);
+  await offline.task;
+  assert.deepEqual(offline.provider.getModels(), []);
+  const online = call(server.baseUrl, "test-key", undefined);
+  await assert.rejects(online.task, /HTTP 503/);
+  assert.deepEqual(online.provider.getModels(), []);
+  assert.deepEqual(server.headers, [undefined]);
+});
+
 test("denial clears the snapshot and keeps the opaque HTTP 404 mapping", async () => {
   const denied = await listen(401, "token test-key");
   const opaque = await listen(404, "");
