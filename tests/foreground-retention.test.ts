@@ -10,6 +10,8 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocketServer } from "ws";
+import { ResponsesWS } from "openai/resources/responses/ws";
+import { decodeJsonBody } from "./fixtures/wire-decode.ts";
 import { createOpenAIApiProvider } from "../index.ts";
 import { formatRecoveryDiagnostics } from "../src/recovery-observability.ts";
 import { closeResponsesWebSockets, createResponsesWebSocketBridge } from "../src/responses-websocket-fetch.ts";
@@ -107,7 +109,10 @@ for (const mode of ["untrusted", "store-false", "no-proof", "duplicate-proof", "
       }
       assert.deepEqual(calls, ["POST", mode === "cancel" ? "POST" : "GET"]);
     }
-    assert.ok(!formatRecoveryDiagnostics(baseUrl).join("\n").includes(proof));
+    const diagnostics = formatRecoveryDiagnostics(baseUrl).join("\n");
+    assert.ok(!diagnostics.includes(proof));
+    if (mode === "no-proof" || mode === "duplicate-proof") assert.match(diagnostics, /offered, not confirmed/);
+    if (mode === "untrusted") assert.match(diagnostics, /not offered \(untrusted endpoint\)/);
   });
 }
 
@@ -202,11 +207,20 @@ const live = (["stream", "streamSimple"] as const).flatMap(method =>
   (["sse", "auto", "websocket"] as const).map(transport => ({ method, transport, phase: "live" as const })));
 const offline = (["sse", "auto"] as const).flatMap(transport =>
   (["offline-completed", "offline-failed"] as const).map(phase => ({ method: "streamSimple" as const, transport, phase })));
-for (const { method, transport, phase } of [...live, ...offline]) {
+const defaults = (["stream", "streamSimple"] as const).flatMap(method =>
+  (["sse", "auto"] as const).map(transport => ({ method, transport, phase: "default" as const })));
+for (const { method, transport, phase } of [...live, ...offline, ...defaults]) {
   test(`${method}/${transport} ${phase}: cut event 43 between Pi and the real relay + Keeper`, { skip: !keeper || !relay, timeout: 15000 }, async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "retention-integration-"));
     const logs: string[] = [];
     let creates = 0, upgrades = 0, checks = 0, cuts = 0, gets = 0;
+    const offlineEnd = phase === "offline-completed" || phase === "offline-failed";
+    const stores: unknown[] = [];
+    const original = ResponsesWS.prototype.send;
+    t.mock.method(ResponsesWS.prototype, "send", function (this: ResponsesWS, event: Parameters<typeof original>[0]) {
+      if (event.type === "response.create") stores.push(event.store);
+      return original.call(this, event);
+    });
     const prefix = Promise.withResolvers<void>();
     const attached = Promise.withResolvers<void>();
     const short = "a".repeat(41);
@@ -221,7 +235,7 @@ for (const { method, transport, phase } of [...live, ...offline]) {
       for (const char of short) delta(char);
       await prefix.promise;
       delta(suffix);
-      if (phase === "live") await attached.promise;
+      if (!offlineEnd) await attached.promise;
       if (phase === "offline-failed") {
         send({ type: "response.failed", response: { id, status: "failed", output: [], error: { code: "fixture_failure", message: "fixture failed" } } });
         return;
@@ -262,7 +276,7 @@ for (const { method, transport, phase } of [...live, ...offline]) {
     });
     const keep = await start(t, keeper!, up, { STORE_DIR: dir, FOREGROUND_RETENTION: "true" }, logs);
     const edge = await start(t, relay!, keep, { WS_PING_INTERVAL: "15s" }, logs);
-    let cut = false, receivedTail = false;
+    let cut = false, receivedTail = false, offered = false, confirmed = false;
     const sockets = new Set<Socket>();
     const fault = tcpServer(client => {
       const remote = connect(edge, host);
@@ -271,6 +285,12 @@ for (const { method, transport, phase } of [...live, ...offline]) {
         socket.on("error", () => socket.destroy());
         socket.on("close", () => sockets.delete(socket));
       }
+      let firstWrite = true;
+      client.on("data", chunk => {
+        if (!firstWrite) return;
+        firstWrite = false;
+        offered ||= /\r\nx-responses-retention: v1\r\n/i.test(chunk.toString("latin1"));
+      });
       client.pipe(remote);
       client.on("close", () => remote.destroy());
       let held = Buffer.alloc(0);
@@ -284,11 +304,16 @@ for (const { method, transport, phase } of [...live, ...offline]) {
         if (held.length && cut) { receivedTail = true; drop(); }
         else client.end();
       });
+      let firstRead = true;
       remote.on("data", data => {
+        if (firstRead) {
+          firstRead = false;
+          confirmed ||= /\r\nx-responses-retention: v1; grace=300\r\n/i.test(data.toString("latin1"));
+        }
         if (!cut) { client.write(data); return; }
         held = Buffer.concat([held, data]);
         assert.ok(held.length < 65536);
-        if (phase === "live") drop();
+        if (!offlineEnd) drop();
         else if (transport === "sse" && held.includes("\r\n0\r\n\r\n")) {
           receivedTail = true;
           drop();
@@ -309,8 +334,12 @@ for (const { method, transport, phase } of [...live, ...offline]) {
     let proof = "";
     const send: typeof fetch = async (input, init) => {
       const request = new Request(input, init);
+      if (request.method === "POST" && phase === "default") {
+        const body = decodeJsonBody(Buffer.from(await request.clone().arrayBuffer()), request.headers.get("content-encoding"));
+        stores.push((body as { store?: boolean }).store);
+      }
       if (request.method === "GET") {
-        if (phase !== "live") assert.ok(receivedTail, "GET started before the relay ended the original response");
+        if (offlineEnd) assert.ok(receivedTail, "GET started before the relay ended the original response");
         gets++;
         const url = new URL(request.url);
         assert.equal(url.origin, new URL(baseUrl).origin);
@@ -328,7 +357,7 @@ for (const { method, transport, phase } of [...live, ...offline]) {
     const labels: string[] = [];
     const source = createOpenAIApiProvider()[method](model, { messages: [{ role: "user", content: "test", timestamp: 1 }] }, {
       apiKey: "fixture-key", transport, fetch: send, sessionId: "fixture", maxRetries: 0, signal: AbortSignal.timeout(11000),
-      onPayload: (payload: any) => ({ ...payload, store: true }),
+      ...(phase === "default" ? {} : { onPayload: (payload: any) => ({ ...payload, store: true }) }),
       onTransport: label => { if (label) labels.push(label); },
     });
     let visible = "", terminals = 0;
@@ -341,7 +370,13 @@ for (const { method, transport, phase } of [...live, ...offline]) {
     }
     const output = await source.result();
     assert.deepEqual([creates, upgrades, cuts], [1, transport === "sse" ? 0 : 1, 1]);
-    if (transport === "websocket") {
+    if (phase === "default") {
+      assert.deepEqual(stores, [transport === "auto"], "unexpected SDK storage selection");
+      assert.deepEqual([offered, confirmed], [transport === "auto", transport === "auto"]);
+      const lines = formatRecoveryDiagnostics(baseUrl, "fixture").join("\n");
+      assert.ok(lines.includes(transport === "auto" ? "offered and confirmed" : "not offered (store:false)"));
+    }
+    if (transport === "websocket" || (phase === "default" && transport === "sse")) {
       assert.deepEqual([gets, checks, terminals, output.stopReason], [0, 0, 0, "error"]);
       assert.ok(!labels.includes("SSE/recovery"));
       return;

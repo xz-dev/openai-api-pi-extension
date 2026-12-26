@@ -3,6 +3,8 @@ const MAX_GATEWAY_STATES = 64;
 const OPERATION_PROOF_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 export type RetentionSource = "http" | "websocket";
+export type RetentionOffer = "offered" | "disabled" | "untrusted endpoint" | "strict WS" | "store:false" | "background" | "not streaming" | "unsupported caller";
+type OfferObservation = { source: RetentionSource; decision: RetentionOffer };
 export type HeaderFieldState = "absent" | "valid" | "malformed" | "duplicate";
 
 export type RetentionObservation = {
@@ -33,12 +35,14 @@ export type RecoveryEvent = {
 };
 
 type GatewayRecoveryState = {
+  lastOffer?: OfferObservation;
   retention: Partial<Record<RetentionSource, RetentionObservation>>;
   recoveryEvents: RecoveryEvent[];
   recoveryCount: number;
 };
 
 export type GatewayRecoveryDiagnostics = {
+  lastOffer?: OfferObservation;
   retention: Partial<Record<RetentionSource, RetentionObservation>>;
   recoveryEvents: readonly RecoveryEvent[];
   recoveryCount: number;
@@ -149,6 +153,12 @@ function operationField(value: string | readonly string[] | null | undefined): {
   return { state: "malformed", detail };
 }
 
+export function observeRetentionOffer(baseUrl: string, sessionId: string | undefined, source: RetentionSource, decision: RetentionOffer): void {
+  const current = stateFor(baseUrl, sessionId);
+  current.lastOffer = { source, decision };
+  delete current.retention[source];
+}
+
 /** Only return a proof to the requesting invocation, never to the diagnostics state. */
 export function observeResponsesRetentionHandshake(
   baseUrl: string,
@@ -211,6 +221,7 @@ export function getRecoveryDiagnostics(baseUrl: string, sessionId?: string): Gat
   const state = diagnostics.get(key(baseUrl, sessionId));
   if (!state) return undefined;
   return {
+    lastOffer: state.lastOffer && { ...state.lastOffer },
     retention: { ...state.retention },
     recoveryEvents: state.recoveryEvents.map((event) => ({ ...event })),
     recoveryCount: state.recoveryCount,
@@ -271,6 +282,13 @@ export function formatRecoveryDiagnostics(baseUrl: string, sessionId?: string): 
     `Retention handshake HTTP: ${formatRetention(current?.retention.http)}`,
     `Retention handshake WS 101: ${formatRetention(current?.retention.websocket)}`,
   ];
+  const offer = current?.lastOffer;
+  if (offer) {
+    const state = current.retention[offer.source]?.state;
+    const result = offer.decision !== "offered" ? `not offered (${offer.decision})`
+      : state === "negotiated" ? "offered and confirmed" : "offered, not confirmed";
+    lines.push(`Retention request (${offer.source}): ${result}`);
+  }
   if (!current || current.recoveryEvents.length === 0) {
     lines.push("Actual same-response recovery: none observed");
   } else {

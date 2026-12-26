@@ -5,8 +5,10 @@ import type { IncomingMessage } from "node:http";
 export async function readJsonBody(request: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   for await (const chunk of request) chunks.push(Buffer.from(chunk as Uint8Array));
-  const raw = Buffer.concat(chunks);
-  const encoding = request.headers["content-encoding"];
+  return decodeJsonBody(Buffer.concat(chunks), request.headers["content-encoding"]);
+}
+
+export function decodeJsonBody(raw: Buffer, encoding?: string | null): unknown {
   const body =
     encoding === "zstd" ? zstdDecompressSync(raw)
     : encoding === "gzip" ? gunzipSync(raw)

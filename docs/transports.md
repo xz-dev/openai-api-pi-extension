@@ -239,6 +239,13 @@ existing retry budget. A WS-origin GET is `SSE/recovery`. Cancellation requests
 an authenticated stop; an unknown ID is not evidence of expiration. A new Pi
 invocation cannot claim a previous turn from a session ID or matching prompt.
 
+The trusted URL alone does **not** override `store:false`. In the tested Pi SDK,
+explicit SSE sets `store:false` by default, so neither entry point offers retention
+unless the caller permits storage. Auto mode with the existing checkpoint policy
+sent `store:true` in the loopback control. Check `/provider-info` for `not offered`
+(with a reason), `offered, not confirmed`, or `offered and confirmed`. A recovery
+GET has its own outcome, independent of the initial negotiation.
+
 ## Request compression
 
 Lossless HTTP and WebSocket compression uses the shared transport package on

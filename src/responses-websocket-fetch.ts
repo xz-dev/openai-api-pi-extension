@@ -26,7 +26,8 @@ import { captureCheckpoint, hashCanonical, planCheckpoint, responseEventOutput, 
 import { replayBackgroundSse } from "./background-replay.ts";
 import { isBackgroundReplayGet, isTransientNetworkError, observeSseNetworkResponse, ResponsesWebSocketCloseError, ResponsesWebSocketTransportError,
   type BridgeNetworkFailure } from "./network-recovery.ts";
-import { observeRecoveryEvent, observeRecoveryRejection, observeResponsesRetentionHandshake, resetRecoveryDiagnostics } from "./recovery-observability.ts";
+import { observeRecoveryEvent, observeRecoveryRejection, observeResponsesRetentionHandshake, observeRetentionOffer,
+  resetRecoveryDiagnostics, type RetentionOffer } from "./recovery-observability.ts";
 
 const SOCKET_TTL_MS = 5 * 60 * 1000;
 const ANCHOR_TTL_MS = 10 * 60 * 1000;
@@ -139,14 +140,19 @@ type CheckpointProbe = { state: CheckpointCooldownState; attempted: boolean; fai
 // Independent checkpoint/transport progression; state objects preserve probe ownership.
 const checkpointCooldown = new Map<string, CheckpointCooldownState>();
 
-function mayOfferRetention(model: Model<"openai-responses">, request: Request, body: RequestBody, options: BridgeOptions): boolean {
+function retentionDecision(model: Model<"openai-responses">, request: Request, body: RequestBody, options: BridgeOptions): RetentionOffer {
   const configured = process.env.OPENAI_API_EXTENSION_RETENTION_BASE_URL?.trim().replace(/\/+$/, "");
-  if (!configured || configured !== model.baseUrl.replace(/\/+$/, "") || model.provider !== "openai-api-extension"
-    || !options.foregroundReplay || !options.beforeNetworkRetry || (options.transport !== "sse" && options.transport !== "auto")
-    || body.stream !== true || body.background === true || body.store === false || !request.headers.has("authorization")) return false;
+  if (!configured) return "disabled";
   const endpoint = new URL(request.url);
-  return endpoint.href === `${configured}/responses` && !endpoint.username && !endpoint.password &&
-    (endpoint.protocol === "https:" || (endpoint.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(endpoint.hostname)));
+  const secure = endpoint.protocol === "https:" || (endpoint.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(endpoint.hostname));
+  if (!secure || endpoint.username || endpoint.password || configured !== model.baseUrl.replace(/\/+$/, "")
+    || endpoint.href !== `${configured}/responses` || model.provider !== "openai-api-extension") return "untrusted endpoint";
+  if (options.transport !== "sse" && options.transport !== "auto") return "strict WS";
+  if (body.store === false) return "store:false";
+  if (body.background === true) return "background";
+  if (body.stream !== true) return "not streaming";
+  if (!options.foregroundReplay || !options.beforeNetworkRetry || !request.headers.has("authorization")) return "unsupported caller";
+  return "offered";
 }
 
 function transportKey(baseUrl: string, sessionId?: string): string {
@@ -712,7 +718,9 @@ export function createResponsesWebSocketBridge(
       throw error;
     }
     if (options.checkpoints?.enabled === true && body.store === true) delete body.store;
-    const offered = mayOfferRetention(model, fallbackRequest, body, options);
+    const decision = retentionDecision(model, fallbackRequest, body, options);
+    observeRetentionOffer(model.baseUrl, options.sessionId, "http", decision);
+    const offered = decision === "offered";
     const wireRequest = new Request(fallbackRequest, { body: JSON.stringify(body), ...(offered ? { redirect: "error" } : {}) });
     if (offered) wireRequest.headers.set("X-Responses-Retention", "v1");
     if (!options.fetch) negotiateSseResponse(wireRequest);
@@ -960,7 +968,9 @@ export function createResponsesWebSocketBridge(
           const compression = await getWebSocketCompressionPolicy(socketUrl.toString(), compressionHeaders);
           // Resolve policy before entering the synchronous connection-pool critical section.
           const handshake = new Headers(request.headers);
-          if (mayOfferRetention(model, request, requestBody, options)) handshake.set("X-Responses-Retention", "v1");
+          const decision = retentionDecision(model, request, requestBody, options);
+          observeRetentionOffer(model.baseUrl, options.sessionId, "websocket", decision);
+          if (decision === "offered") handshake.set("X-Responses-Retention", "v1");
           const acquired = acquire(model, options, handshake, compression, recoveryState !== undefined || connectionLimitRetried);
           const iterator = acquired.connection.ws.stream();
           pending = {
