@@ -163,6 +163,47 @@ test("a late response from the previous scope does not replace the current catal
   }
 });
 
+test("publication rechecks local inputs after Pi queues a restore or a durable write", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "catalog-queued-"));
+  const oldDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  t.after(() => {
+    if (oldDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = oldDir;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const select = (id: string) => writeFileSync(join(dir, "openai-api-extension.yaml"), `include_models: ["${id}"]\n`);
+  let requests = 0;
+  const server = await listen((_req, res) => {
+    requests++;
+    res.writeHead(200, { etag: '"tag"' }).end(catalog("a"));
+  });
+  t.after(server.close);
+  for (const restore of [true, false]) {
+    select("a");
+    const provider = createOpenAIApiProvider();
+    const gate = Promise.withResolvers<void>();
+    const queued = Promise.withResolvers<void>();
+    const pending = provider.refreshModels!({
+      credential: { type: "api_key", key: "test-key", env: { OPENAI_API_EXTENSION_BASE_URL: server.baseUrl } },
+      stored: restore ? { models: [previous], scope: catalogScope(server.baseUrl, "test-key"), checkedAt: 1, etag: '"tag"' } : undefined,
+      force: true, allowNetwork: true, signal: AbortSignal.timeout(5000),
+      publish: async (p: { update(): void }) => {
+        queued.resolve();
+        await gate.promise;
+        p.update();
+        return true;
+      },
+    } as never);
+    await queued.promise;
+    select("b");
+    gate.resolve();
+    await assert.rejects(pending, /metadata changed/);
+    assert.deepEqual(provider.getModels(), []);
+    assert.equal(requests, restore ? 0 : 1);
+  }
+});
+
 test("local rule changes invalidate both offline rows and validators, even during compilation", { timeout: 10000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "catalog-rules-"));
   const oldDir = process.env.PI_CODING_AGENT_DIR;

@@ -45,8 +45,8 @@ async function gateway(modelId: string, expectedKey = "test-key", includeLimits 
   return { baseUrl: `http://127.0.0.1:${address.port}/v1`, requests };
 }
 
-function snapshotBinding(baseUrl: string) {
-  return { scope: catalogScope(baseUrl, "test-key"), checkedAt: 10 };
+function snapshotBinding(baseUrl: string, fixedProxy?: string) {
+  return { scope: catalogScope(baseUrl, "test-key", undefined, { fixedProxy }), checkedAt: 10 };
 }
 
 function authContext(env: Record<string, string | undefined> = {}): AuthContext {
@@ -498,7 +498,7 @@ test("extension registration and offline restore do not make requests with a fix
   await credentials.modify(PROVIDER, async () => ({
     type: "api_key", key: "test-key", env: { [BASE_URL_ENV]: server.baseUrl },
   }));
-  await modelsStore.write(PROVIDER, { ...snapshotBinding(server.baseUrl), models: [{
+  await modelsStore.write(PROVIDER, { ...snapshotBinding(server.baseUrl, "socks5h://127.0.0.1:1"), models: [{
     id: "stored-model", name: "stored-model", provider: PROVIDER, api: "openai-responses",
     baseUrl: server.baseUrl, reasoning: false, input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 64000, maxTokens: 8192,
@@ -942,6 +942,80 @@ for (const { label, yaml, reason } of [
     assert.deepEqual(hits, {});
   });
 }
+
+test("a queued Pi store write cannot expose stale rows after a rule change or a restart", { timeout: 10000 }, async (t) => {
+  metadataEnv('include_models: ["a"]');
+  const tags: (string | undefined)[] = [];
+  const server = await listen(createServer((req, res) => {
+    tags.push(req.headers["if-none-match"]);
+    res.writeHead(200, { etag: '"stable"' }).end(JSON.stringify({ models: [{ slug: "a" }, { slug: "b" }] }));
+  }));
+  t.after(server.close);
+  const credentials = new InMemoryCredentialStore();
+  await credentials.modify(PROVIDER, async () => ({ type: "api_key", key: "test-key", env: { [BASE_URL_ENV]: server.url } }));
+  const queued = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const modelsStore = new InMemoryModelsStore();
+  const write = modelsStore.write.bind(modelsStore);
+  modelsStore.write = async (...args) => {
+    queued.resolve();
+    await release.promise;
+    await write(...args);
+  };
+  const open = () => {
+    const models = createModels({ credentials, modelsStore, authContext: authContext() });
+    models.setProvider(createOpenAIApiProvider([], undefined, undefined, undefined, undefined, currentDeps));
+    return models;
+  };
+  const before = open();
+  const pending = before.refresh({ force: true });
+  await queued.promise;
+  writeFileSync(join(process.env.PI_CODING_AGENT_DIR!, "openai-api-extension.yaml"), 'include_models: ["b"]');
+  release.resolve();
+  assert.match((await pending).errors.get(PROVIDER)?.message ?? "", /metadata changed/);
+  assert.equal(before.getModel(PROVIDER, "a"), undefined);
+  const next = open();
+  await next.refresh({ allowNetwork: false });
+  assert.equal(next.getModel(PROVIDER, "a"), undefined);
+  assert.equal((await next.refresh({ force: true })).errors.size, 0);
+  assert.ok(next.getModel(PROVIDER, "b"));
+  assert.deepEqual(tags, [undefined, undefined]);
+});
+
+test("a proxy change on disk cannot label the running proxy's rows for the next provider", async (t) => {
+  const first = await startHttpProxy();
+  const second = await startHttpProxy();
+  t.after(first.close);
+  t.after(second.close);
+  metadataEnv(`proxy: ${JSON.stringify(first.url)}\nchain: ["@self"]`);
+  const original = await loadExtension();
+  const validators: (string | undefined)[] = [];
+  const server = await listen(createServer((req, res) => {
+    validators.push(req.headers["if-none-match"]);
+    res.writeHead(200, { etag: '"same"' }).end(JSON.stringify({ models: [{ slug: "first-proxy-model" }] }));
+  }));
+  t.after(server.close);
+  const credentials = new InMemoryCredentialStore();
+  const modelsStore = new InMemoryModelsStore();
+  await credentials.modify(PROVIDER, async () => ({
+    type: "api_key", key: "test-key", env: { [BASE_URL_ENV]: server.url },
+  }));
+  const models = createModels({ credentials, modelsStore, authContext: authContext() });
+  models.setProvider(original.provider);
+  writeFileSync(join(process.env.PI_CODING_AGENT_DIR!, "openai-api-extension.yaml"), `proxy: ${JSON.stringify(second.url)}\nchain: ["@self"]`);
+  assert.equal((await models.refresh({ force: true })).errors.size, 0);
+  assert.equal(first.forwarded.length, 1);
+  assert.equal(original.provider.getModels().length, 1);
+  const reloaded = await loadExtension();
+  const next = createModels({ credentials, modelsStore, authContext: authContext() });
+  next.setProvider(reloaded.provider);
+  await next.refresh({ allowNetwork: false });
+  assert.equal(reloaded.provider.getModels().length, 0);
+  assert.equal(second.forwarded.length, 0);
+  assert.equal((await next.refresh({ force: true })).errors.size, 0);
+  assert.equal(second.forwarded.length, 1);
+  assert.deepEqual(validators, [undefined, undefined]);
+});
 
 test("registered login, refresh and catalog diagnostics send /models via the YAML proxy", { timeout: 10_000 }, async (t) => {
   const fixed = await startHttpProxy();

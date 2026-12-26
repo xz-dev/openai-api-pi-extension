@@ -134,17 +134,19 @@ function catalogInputs(deps?: CompileDeps) {
 }
 
 /** Bump the projection revision when mapping a gateway row to a Pi model changes. */
-export function catalogScope(baseUrl: string, apiKey: string, clientVersion = VERSION, inputs = catalogInputs()): string {
+export function catalogScope(baseUrl: string, apiKey: string, clientVersion = VERSION, proxy?: PluginProxySnapshot, inputs = catalogInputs()): string {
   const { text, source } = inputs;
   return createHash("sha256").update(JSON.stringify([
     PROVIDER, "openai-responses/v1", catalogUrl(baseUrl, clientVersion).href, apiKey, text,
+    // The loaded transport can differ from a proxy edit on disk until the next reload.
+    proxy?.fixedProxy, proxy?.proxyCa,
     source.source, source.generation, source.modelsDev?.version, source.modelparams?.version,
   ])).digest("hex");
 }
 
-function currentCatalogScope(baseUrl: string, apiKey: string, deps?: CompileDeps): string | undefined {
+function currentCatalogScope(baseUrl: string, apiKey: string, deps?: CompileDeps, proxy?: PluginProxySnapshot): string | undefined {
   try {
-    return catalogScope(baseUrl, apiKey, VERSION, catalogInputs(deps));
+    return catalogScope(baseUrl, apiKey, VERSION, proxy, catalogInputs(deps));
   } catch {
     // An unreadable projection cannot authorize fallback or diagnostics.
     return undefined;
@@ -814,7 +816,7 @@ function apiKeyAuth(
         const { models, notes, warnings } = await enrichCatalog(fetched.entries, baseUrl, interaction.signal, deps, inputs);
         // A cancelled login must not publish the catalogue it fetched.
         interaction.signal.throwIfAborted();
-        onValidated(catalogScope(baseUrl, apiKey, VERSION, inputs), models, fetched.etag);
+        onValidated(catalogScope(baseUrl, apiKey, VERSION, proxySnapshot, inputs), models, fetched.etag);
         for (const note of notes) interaction.notify({ type: "info", message: formatPluginOutput(`Metadata: ${note}`, [apiKey]) });
         for (const warning of warnings) {
           interaction.notify({ type: "info", message: formatPluginOutput(`Metadata warning: ${warning}`, [apiKey]) });
@@ -1093,13 +1095,21 @@ export function createOpenAIApiProvider(
         await context.publish({ update: () => { models = []; } });
         throw error;
       }
-      const scope = baseUrl && apiKey && inputs ? catalogScope(baseUrl, apiKey, VERSION, inputs) : undefined;
+      const scope = baseUrl && apiKey && inputs ? catalogScope(baseUrl, apiKey, VERSION, proxySnapshot, inputs) : undefined;
+      const stillCurrent = () => baseUrl && apiKey && scope === currentCatalogScope(baseUrl, apiKey, metadataDeps, proxySnapshot);
+      const requireCurrent = () => {
+        if (stillCurrent()) return;
+        models = [];
+        catalogStatus.delete(provider);
+        throw new Error("Local model metadata changed during refresh");
+      };
       if (validatedLogin?.scope !== scope) validatedLogin = undefined;
       if (validatedLogin) {
         const validated = validatedLogin;
         if (!(await context.publish({
           persist: catalogRecord(validated.models, validated.checkedAt, validated.scope, validated.etag),
           update: () => {
+            requireCurrent();
             models = validated.models;
             if (!context.allowNetwork) offlineRestore = context.signal;
             validatedLogin = undefined;
@@ -1123,7 +1133,7 @@ export function createOpenAIApiProvider(
           if (!(await context.publish({ update: () => { models = []; } }))) return;
         }
         if (restored) {
-          if (!(await context.publish({ update: () => { models = restored!; } }))) return;
+          if (!(await context.publish({ update: () => { requireCurrent(); models = restored!; } }))) return;
           if (scope && catalogStatus.get(provider)?.scope !== scope) {
             catalogStatus.set(provider, { ...newMetrics(), source: "snapshot", stage: "offline", scope,
               outcome: "cached", checkedAt: stored?.checkedAt, count: restored.length, etag: Boolean(stored?.etag), totalMs: null });
@@ -1141,10 +1151,10 @@ export function createOpenAIApiProvider(
         }
       }
       if (!context.allowNetwork || context.signal.aborted || !baseUrl || !apiKey || !scope || !inputs) return;
+      if (scopedRestore) requireCurrent();
       const validator = scopedRestore ? context.stored?.etag : undefined;
       const shared = shareCatalog(`${scope}\0${validator ?? ""}\0${scopedRestore ? "warm" : "cold"}`, scopedRestore, context.signal, (signal, metrics) =>
         fetchEnrichedCatalog(baseUrl, apiKey, signal, metadataDeps, proxySnapshot, validator, metrics, inputs));
-      const stillCurrent = () => scope === currentCatalogScope(baseUrl, apiKey, metadataDeps);
       const validation = shared.result.then(async (loaded) => {
         if (context.signal.aborted || shared.generation !== refreshGeneration) return;
         const refreshed = loaded?.models ?? restored;
@@ -1155,11 +1165,16 @@ export function createOpenAIApiProvider(
         // Report only after the publish is accepted: an aborted or superseded
         // refresh must not surface notes for a catalog that never went live.
         shared.metrics.stage = "publish";
-        if (!stillCurrent()) throw new Error("Local model metadata changed during refresh");
+        requireCurrent();
         const checkedAt = Date.now();
         const published = await context.publish({
           persist: catalogRecord(refreshed, checkedAt, scope, etag),
-          update: () => { if (shared.generation === refreshGeneration && !context.signal.aborted) models = refreshed; },
+          update: () => {
+            if (shared.generation !== refreshGeneration || context.signal.aborted) return;
+            // Pi queues the store write before this callback. The stored scope protects the next restore.
+            requireCurrent();
+            models = refreshed;
+          },
         });
         if (published === false || shared.generation !== refreshGeneration || context.signal.aborted) return;
         catalogStatus.set(provider, {
@@ -1315,7 +1330,7 @@ export default async function (pi: ExtensionAPI, dependencies: {
         ].join("\n"), "error", [apiKey]);
         return;
       }
-      const scope = currentCatalogScope(baseUrl, apiKey, dependencies.metadataCompile);
+      const scope = currentCatalogScope(baseUrl, apiKey, dependencies.metadataCompile, proxySnapshot);
       const status = scope ? readCatalogStatus(provider, scope) : { outcome: "unavailable" as const };
       const configError = "configError" in status ? status.configError : undefined;
       const failure = "failure" in status ? status.failure : undefined;
