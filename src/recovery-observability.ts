@@ -27,6 +27,7 @@ export type RecoveryEvent = {
   cursor?: number;
   error?: string;
   rejectedStatus?: number;
+  outcome?: "completed" | "failed" | "cancelled" | "interrupted" | "rejected";
   fallback?: "websocket→sse";
   originTransport?: "sse" | "websocket";
 };
@@ -184,7 +185,7 @@ export function observeRecoveryEvent(
   baseUrl: string,
   sessionId: string | undefined,
   event: Omit<RecoveryEvent, "observedAt" | "error"> & { error?: unknown },
-): void {
+): RecoveryEvent {
   const state = stateFor(baseUrl, sessionId);
   const { error, rejectedStatus, ...details } = event;
   const recorded: RecoveryEvent = {
@@ -196,19 +197,14 @@ export function observeRecoveryEvent(
   state.recoveryEvents.unshift(recorded);
   if (state.recoveryEvents.length > MAX_RECOVERY_EVENTS) state.recoveryEvents.length = MAX_RECOVERY_EVENTS;
   state.recoveryCount++;
+  return recorded;
 }
 
-/** Attaches a retrieval rejection to the matching already-dispatched attempt. */
-export function observeRecoveryRejection(
-  baseUrl: string,
-  sessionId: string | undefined,
-  attempt: number,
-  status: number,
-): void {
-  if (!Number.isInteger(status) || status < 100 || status > 599) return;
-  const event = stateFor(baseUrl, sessionId).recoveryEvents
-    .find((entry) => entry.attempt === attempt && entry.rejectedStatus === undefined);
-  if (event) event.rejectedStatus = status;
+// The attempt number is local to an invocation, not unique in a session.
+export function observeRecoveryRejection(event: RecoveryEvent | undefined, status: number): void {
+  if (!event || !Number.isInteger(status) || status < 100 || status > 599) return;
+  event.rejectedStatus = status;
+  event.outcome = "rejected";
 }
 
 export function getRecoveryDiagnostics(baseUrl: string, sessionId?: string): GatewayRecoveryDiagnostics | undefined {
@@ -259,6 +255,7 @@ function formatEvent(event: RecoveryEvent): string {
   const fields: string[] = [event.label, event.kind];
   if (event.attempt !== undefined) fields.push(`attempt=${event.attempt}`);
   if (event.cursor !== undefined) fields.push(`cursor=${event.cursor}`);
+  if (event.outcome) fields.push(`outcome=${event.outcome}`);
   if (event.originTransport) fields.push(`origin=${event.originTransport}`);
   if (event.fallback) fields.push(`fallback=${event.fallback}`);
   if (event.error) fields.push(`error=${JSON.stringify(event.error)}`);

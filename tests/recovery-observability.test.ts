@@ -15,6 +15,7 @@ import {
   formatRecoveryDiagnostics,
   getRecoveryDiagnostics,
   observeRecoveryEvent,
+  observeRecoveryRejection,
   observeResponsesRetentionHandshake,
   resetRecoveryDiagnostics,
   sanitizeRecoveryDiagnostic,
@@ -222,6 +223,16 @@ test("WS-origin background GET is labelled and recorded as SSE/recovery, never W
   assert.equal(events[0]?.fallback, "websocket→sse");
   assert.ok(!JSON.stringify(events).includes("resp_secret"));
   closeResponsesWebSockets(sessionId);
+});
+
+test("overlapping attempt numbers cannot misattribute another request's failure", () => {
+  const url = "https://fixture.invalid/v1";
+  const first = observeRecoveryEvent(url, "shared", { kind: "foreground-get", label: "SSE/recovery", transport: "sse", attempt: 1, cursor: 42 });
+  observeRecoveryEvent(url, "shared", { kind: "foreground-get", label: "SSE/recovery", transport: "sse", attempt: 1, cursor: 7 });
+  observeRecoveryRejection(first, 403);
+  const events = getRecoveryDiagnostics(url, "shared")!.recoveryEvents;
+  assert.deepEqual(events.map(e => [e.cursor, e.outcome, e.rejectedStatus]), [[7, undefined, undefined], [42, "rejected", 403]]);
+  resetRecoveryDiagnostics("shared");
 });
 
 test("/provider-info renders detailed redacted recovery diagnostics", async (t) => {

@@ -269,6 +269,8 @@ for (const { method, transport, phase } of [...live, ...offline]) {
     assert.equal(labels.filter(l => l === "SSE/recovery").length, 1);
     const diagnostics = formatRecoveryDiagnostics(baseUrl, "fixture").join("\n");
     assert.match(diagnostics, /SSE\/recovery foreground-get attempt=1 cursor=42/);
+    assert.ok(diagnostics.includes(phase === "offline-failed" ? "outcome=failed" : "outcome=completed"));
+    if (transport === "auto") assert.ok(diagnostics.includes("fallback=websocket→sse"));
     assert.ok(![diagnostics, ...logs].some(s => s.includes(proof) || s.includes("fixture-key")), "diagnostic leak");
   });
 }

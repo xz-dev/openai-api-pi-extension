@@ -609,6 +609,11 @@ export function createResponsesWebSocketBridge(
   // Pi may retry fetch within one model request; SSE stays selected until it ends.
   let useSse = false;
   let backgroundReplayGetAttempts = 0;
+  let lastRecovery: ReturnType<typeof observeRecoveryEvent> | undefined;
+  const recordRecovery = (event: Parameters<typeof observeRecoveryEvent>[2]) => {
+    if (lastRecovery) lastRecovery.outcome ??= "interrupted";
+    lastRecovery = observeRecoveryEvent(model.baseUrl, options.sessionId, event);
+  };
   let checkpointProbe: CheckpointProbe | undefined;
   const releaseProbes = () => {
     if (recoveryState) recoveryState.recovering = false;
@@ -675,9 +680,9 @@ export function createResponsesWebSocketBridge(
     replay.local = true;
     return replayBackgroundSse(response, request, fallbackFetch, options.beforeNetworkRetry!, signal,
       error => markNetworkFailure(error, "sse", true, "stream"),
-      (status, attempt) => {
+      (status) => {
         replay.rejectedStatus = status;
-        observeRecoveryRejection(model.baseUrl, options.sessionId, attempt, status);
+        observeRecoveryRejection(lastRecovery, status);
       },
       ({ cursor, attempt, error }) => {
         if (proof && pending) {
@@ -687,7 +692,7 @@ export function createResponsesWebSocketBridge(
         actualTransports.set(statusKey, "sse");
         report("waiting", "SSE/recovery");
         void notifyTransport("SSE/recovery");
-        observeRecoveryEvent(model.baseUrl, options.sessionId, {
+        recordRecovery({
           label: "SSE/recovery", transport: "sse", kind: proof ? "foreground-get" : "background-get", cursor, attempt, error,
           originTransport: origin, ...(origin === "websocket" ? { fallback: "websocket→sse" as const } : {}),
         });
@@ -822,7 +827,7 @@ export function createResponsesWebSocketBridge(
         const originTransport = actual === "sse" ? "sse" : actual?.startsWith("websocket") || options.transport !== "sse" ? "websocket" : "sse";
         report("waiting", "SSE/recovery");
         void notifyTransport("SSE/recovery");
-        observeRecoveryEvent(model.baseUrl, options.sessionId, {
+        recordRecovery({
           label: "SSE/recovery", transport: "sse", kind: "background-get",
           attempt: backgroundReplayGetAttempts, ...(cursor !== undefined ? { cursor } : {}),
           ...(networkFailure ? { error: networkFailure.error } : {}),
@@ -831,8 +836,9 @@ export function createResponsesWebSocketBridge(
       }
       if (!responseRequest && !prepared && !coldPrepared) {
         if (!backgroundReplayGet) return fallbackFetch(request.clone());
+        const attempt = lastRecovery;
         const response = await fallbackFetch(request.clone());
-        if (!response.ok) observeRecoveryRejection(model.baseUrl, options.sessionId, backgroundReplayGetAttempts, response.status);
+        if (!response.ok) observeRecoveryRejection(attempt, response.status);
         return response;
       }
       if (terminalRepairFailure) {
@@ -1210,6 +1216,10 @@ export function createResponsesWebSocketBridge(
     },
     observeOutput,
     async finish(output) {
+      if (lastRecovery) {
+        lastRecovery.outcome ??= output.stopReason === "aborted" ? "cancelled"
+          : output.stopReason === "error" ? "failed" : "completed";
+      }
       if (pending?.networkFailure) {
         networkFailure = { ...pending.networkFailure, referenceRepairAttempted };
       }
