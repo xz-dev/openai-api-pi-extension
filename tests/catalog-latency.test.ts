@@ -55,7 +55,7 @@ test("isolated catalog matrix records cold, unchanged, changed and interrupted t
     };
     const ids = () => provider.getModels().map((model) => model.id);
     const take = () => {
-      const status = readCatalogStatus();
+      const status = readCatalogStatus(provider);
       assert.ok(status.outcome !== "unavailable");
       return status as CatalogStatus;
     };
@@ -97,8 +97,10 @@ test("isolated catalog matrix records cold, unchanged, changed and interrupted t
 
     const now = Date.now();
     const callerDeadline = now + 40;
+    const sample = ({ outcome, count, encoding, encodedBytes, decodedBytes, headersMs, bodyMs, compileMs, totalMs }: CatalogStatus) =>
+      ({ outcome, count, encoding, encodedBytes, decodedBytes, headersMs, bodyMs, compileMs, totalMs });
     console.log(JSON.stringify({
-      cold, unchanged, changed, fallback, interruptMs, requests,
+      cold: sample(cold), unchanged: sample(unchanged), changed: sample(changed), fallback: sample(fallback), interruptMs, requests,
       extensionDeadlineMs: warmCatalogDeadline(now, callerDeadline) - now,
       warmCeilingMs: warmCatalogDeadline(now) - now,
     }));
