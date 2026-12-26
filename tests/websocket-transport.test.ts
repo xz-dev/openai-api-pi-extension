@@ -117,6 +117,33 @@ test("cancelling during connecting never queues a WebSocket request", { timeout:
   assert.equal(sent, 0);
 });
 
+for (const cause of ["sdk-deadline", "idle-deadline", "peer-close"] as const) {
+  test(`WS before first event: ${cause} preserves the initiating cause`, { timeout: 5_000 }, async (t) => {
+    let paused: import("ws").WebSocket | undefined;
+    const sdk = new AbortController();
+    const upstream = await server((_body, _connection, socket) => {
+      if (cause === "peer-close") socket.close(1000);
+      else {
+        if (cause === "idle-deadline") {
+          socket.pause(); // Delay the close reply until the bridge's own idle deadline wins.
+          paused = socket;
+        }
+        sdk.abort();
+      }
+    });
+    const bridge = createResponsesWebSocketBridge(model(upstream.baseUrl), {
+      transport: "websocket", timeoutMs: cause === "idle-deadline" ? 250 : 3_000, signal: t.signal,
+    });
+    await assert.rejects(bridge.fetch(`${upstream.baseUrl}/responses`, {
+      method: "POST", body: JSON.stringify({ model: "mock-gpt", input: [], stream: true }), signal: sdk.signal,
+    })).finally(() => paused?.terminate());
+    assert.equal(upstream.connections, 1);
+    assert.equal(t.signal.aborted, false);
+    if (cause === "peer-close") assert.equal(bridge.getNetworkFailure()?.sendStarted, true);
+    else assert.equal(bridge.getNetworkFailure(), undefined);
+  });
+}
+
 test("WS reports waiting before the first frame, then distinguishes creation from output", { timeout: 5_000 }, async (t) => {
   const received = Promise.withResolvers<import("ws").WebSocket>();
   const created = Promise.withResolvers<void>();

@@ -1093,7 +1093,8 @@ export function createResponsesWebSocketBridge(
             // ResponsesWS queues send() until OPEN: a failed handshake never
             // transmitted the frame, so auto may still fall back to SSE.
             const sendStarted = pending.connection.sendStarted;
-            markNetworkFailure(error, "websocket", sendStarted, "before_response");
+            // The peer may echo our SDK deadline close before the idle timer fires.
+            if (!request.signal.aborted) markNetworkFailure(error, "websocket", sendStarted, "before_response");
             durableSent ||= durable && sendStarted;
             // A stale live socket can fail before dispatch. Keep the matching stored
             // anchor for the host's next attempt instead of forcing full-history recovery.

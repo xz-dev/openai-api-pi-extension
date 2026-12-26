@@ -27,6 +27,10 @@ This extension owns transient Responses network recovery for both `stream` and
 `streamSimple`, independent of Pi's ordinary provider retry count. It applies
 under explicit `sse`, `websocket`, `websocket-cached` and `auto`.
 
+A local SDK deadline before the first WS event does not start a network retry,
+even if the peer immediately acknowledges the client close with code 1000.
+The outcome remains unknown. A separate host retry can still start another turn.
+
 Before any assistant output state exists, a transient network loss may start a
 fresh `response.create`, even when the prior send was ambiguous and might have
 reached the server. That duplicate execution and billing risk is deliberate,
