@@ -51,6 +51,7 @@ function checkSummary(result: CheckResult): string {
   const lines = MANAGED_PACKAGES.map((name) => {
     const state = result.packages[name];
     const local = "localVersion" in state ? state.localVersion : undefined;
+    if (state.status === "up-to-date") return `${name}: ${local ?? state.latest} (up-to-date)`;
     const latest = "latest" in state ? state.latest : "unknown";
     return `${name}: ${local ?? (state.status === "missing" ? "missing" : "unknown")} -> ${latest} (${state.status})` +
       (state.status === "query-failed" ? `: ${state.reason}` : "");
