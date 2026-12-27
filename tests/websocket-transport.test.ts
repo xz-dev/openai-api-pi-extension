@@ -228,7 +228,7 @@ test("SDK connection lifetime preserves the active iterator API error", { timeou
   await assert.rejects(response.text(), (error) => {
     assert.ok(error instanceof WebSocketError);
     assert.deepEqual(error.error, fault);
-    assert.equal(error.message, JSON.stringify(fault));
+    assert.equal(error.message, fault.error.message);
     return true;
   });
   assert.equal(requests, 1);
@@ -362,7 +362,7 @@ test("websocket transport reuses Pi request building, parser, auth, and headers"
     request = body;
     completed(socket, "resp_ws", "websocket ok");
   }, (upgrade) => {
-    assert.deepEqual(upgrade.rawHeaders.filter((value) => value.toLowerCase() === "authorization"), ["Authorization"]);
+    assert.equal(upgrade.rawHeaders.filter((value) => value.toLowerCase() === "authorization").length, 1);
     assert.equal(upgrade.headers.authorization, "Bearer bridge-key");
     assert.equal(upgrade.headers["x-bridge-test"], "present");
   });

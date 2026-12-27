@@ -34,7 +34,13 @@ export function replayBackgroundSse(initial: Response, request: Request, send: t
     for (;;) {
       let failure: unknown = new ResponsesNetworkEofError();
       try {
-        for await (const frame of _iterSSEMessages(response, stop)) {
+        // OpenAI 7 flushes unterminated SSE records at EOF. Only delimited records can advance the cursor.
+        const body = response.body!;
+        const records = ReadableStream.from((async function* () {
+          yield* body;
+          throw new ResponsesNetworkEofError();
+        })());
+        for await (const frame of _iterSSEMessages(new Response(records), stop)) {
           signal.throwIfAborted();
           if (frame.data === "[DONE]") break;
           const event = JSON.parse(frame.data);

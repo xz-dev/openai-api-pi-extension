@@ -616,6 +616,7 @@ test("registered login saves the validated key when only model rules are invalid
 test("cancelled login during enrichment never publishes or persists its catalog", async () => {
   // P1-1: caller abort inside the metadata source fetch must abort the whole
   // login; a later refresh keeps the previously stored catalog.
+  metadataEnv(undefined, null);
   const gatewayServer = await gateway("cancelled-model", "test-key");
   const credentials = new InMemoryCredentialStore();
   const modelsStore = new InMemoryModelsStore();
@@ -632,7 +633,6 @@ test("cancelled login during enrichment never publishes or persists its catalog"
 
   // The compile worker is aborted by the caller signal — a hanging loader
   // makes the abort deterministic instead of racing the real package load.
-  metadataEnv(undefined, null);
   const hang: CompileDeps = {
     loadTables: (_sites, signal) => new Promise<SourceTables>((_resolve, reject) => {
       signal?.addEventListener("abort", () => reject(signal.reason), { once: true });

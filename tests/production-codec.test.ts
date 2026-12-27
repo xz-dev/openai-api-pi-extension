@@ -9,6 +9,7 @@ import { registerHooks } from "node:module";
 import { WebSocketServer } from "ws";
 import { discoverAndLoadExtensions, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/compat";
+import { catalogScope } from "../index.ts";
 import { encodeCheckpointOutput } from "../src/checkpoint-adapter.ts";
 import { readJsonBody } from "./fixtures/wire-decode.ts";
 
@@ -59,6 +60,12 @@ function events(id: string, items: any[]) {
 }
 async function fixture(t: any, toolTurn = false, omitAnnotations = false) {
   const dir = await mkdtemp(join(tmpdir(), "production-codec-"));
+  const previousDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  t.after(() => {
+    if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousDir;
+  });
   const source = join(dir, "plugin");
   const pkg = JSON.parse(await readFile(join(project, "package.json"), "utf8"));
   await mkdir(source);
@@ -123,7 +130,9 @@ async function fixture(t: any, toolTurn = false, omitAnnotations = false) {
     assert.deepEqual(loaded.errors, []);
     cleanup = () => loaded.extensions[1].commands.get("checkpoint-test-cleanup")!.handler(options.sessionId, undefined as never);
     const runtime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: join(dir, "models.json"), refreshOnCreate: false,
-      modelsStore: { read: async (id: string) => id === model.provider ? { models: [{ ...model, compat: undefined }], checkedAt: Date.now() } : undefined,
+      modelsStore: { read: async (id: string) => id === model.provider ? { models: [{ ...model, compat: undefined }], checkedAt: Date.now(),
+        scope: catalogScope(baseUrl, options.apiKey, undefined, undefined, { text: undefined, source: { source: "bundled" } }),
+      } : undefined,
         write: async () => {}, delete: async () => {} } });
     runtime.registerNativeProvider(loaded.runtime.pendingNativeProviderRegistrations[0].provider);
     await runtime.refresh({ allowNetwork: false });
@@ -166,7 +175,7 @@ for (const [toolTurn, omitAnnotations] of [[false, false], [true, false], [false
     return stream;
   } };
   const encoded = JSON.parse(JSON.stringify(await encodeCheckpointOutput(api as any, initial.configured as any, context as any, first)));
-  assert.deepEqual(encoded, toolTurn ? [reasoning, call, grammar] : [textItem(first.responseId)]);
+  assert.deepEqual(encoded, toolTurn ? [reasoning, { ...call, status: "completed" }, { ...grammar, status: "completed" }] : [textItem(first.responseId)]);
   assert.equal(preparations, 1); assert.equal(fetches, 0);
   for (const result of await Promise.all(preparationResults)) {
     assert.equal(result.stopReason, "error", "preparation is stopped, never a fake successful model response");
