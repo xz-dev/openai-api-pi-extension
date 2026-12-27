@@ -50,6 +50,7 @@ test("check requires no gateway, renders versions and does not refresh or export
   assert.deepEqual(f.refreshes, []);
   assert.ok(f.notices[0].message.startsWith(`${OUTPUT_PREFIX} `));
   assert.match(f.notices[0].message, /@opencode-ai\/models: 1\.0\.0 -> 2\.0\.0/);
+  assert.match(f.notices[0].message, /^modelparams: 1\.0\.0 \(up-to-date\)$/m);
   assert.match(f.notices[0].message, /\/provider-metadata update/);
 });
 
