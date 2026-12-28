@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -26,18 +26,31 @@ test("Pi restores an environment-only snapshot across processes without probing 
   const addr = server.address();
   assert.ok(addr && typeof addr !== "string");
   const list = async (key: string, ...flags: string[]) => {
-    const { stdout } = await promisify(execFile)(cli!, ["--no-extensions", "-e", resolve(import.meta.dirname, "../index.ts"), "--list-models", ...flags], {
+    const { stdout, stderr } = await promisify(execFile)(cli!, ["--no-extensions", "-e", resolve(import.meta.dirname, "../index.ts"), ...flags, "--list-models"], {
       cwd: home, timeout: 20000, env: {
         HOME: home, PI_CODING_AGENT_DIR: home, PATH: process.env.PATH, NO_PROXY: "127.0.0.1",
         OPENAI_API_EXTENSION_BASE_URL: `http://127.0.0.1:${addr.port}/v1`, OPENAI_API_EXTENSION_API_KEY: key,
         npm_config_offline: "true", PI_SKIP_VERSION_CHECK: "1",
       },
     });
-    return /^openai-api-extension\s+loopback-row\b/m.test(stdout);
+    return { visible: /^openai-api-extension\s+loopback-row\b/m.test(stdout), stderr };
   };
-  assert.equal(await list("fixture-a", "--refresh"), true, "cold refresh");
+  assert.ok((await list("fixture-a", "--refresh")).visible, "cold refresh");
   assert.equal(requests, 1);
-  assert.equal(await list("fixture-a"), true, "warm offline list");
-  assert.equal(await list("fixture-b"), false, "different key");
-  assert.equal(requests, 1, "ordinary listing must not use the network");
+  const path = join(home, "models-store.json");
+  const store = JSON.parse(await readFile(path, "utf8"));
+  const entry = store["openai-api-extension"];
+  assert.ok(entry.scope);
+  delete entry.scope;
+  await writeFile(path, JSON.stringify(store));
+  const legacy = await list("fixture-a");
+  assert.equal(legacy.visible, false);
+  assert.match(legacy.stderr, /openai-api-extension.*pi --refresh --list-models/);
+  assert.equal(requests, 1, "upgrade must not probe during offline restore");
+  assert.ok((await list("fixture-a", "--refresh")).visible, "replace unbound cache without its validator");
+  const warm = await list("fixture-a");
+  assert.ok(warm.visible, "warm offline list");
+  assert.doesNotMatch(warm.stderr, /pi --refresh --list-models/);
+  assert.equal((await list("fixture-b")).visible, false, "different key");
+  assert.equal(requests, 2, "ordinary listing must not use the network");
 });

@@ -887,10 +887,12 @@ export function createOpenAIApiProvider(
   metadataDeps?: Parameters<typeof compileCatalogInWorker>[2],
   proxySnapshot?: PluginProxySnapshot,
   footer?: RequestFooter,
+  onLegacyCatalog?: () => void,
 ): Provider<"openai-responses"> {
   const unconditionalCatalogRefresh = process.env.OPENAI_API_EXTENSION_UNCONDITIONAL_CATALOG_REFRESH === "1";
   let models = initialModels;
   let initialModelsPublished = false;
+  let warnedLegacyCatalog = false;
   let offlineRestore: AbortSignal | undefined;
   let refreshGeneration = 0;
   type SharedCatalog = (CatalogEnrichment & { etag?: string }) | null;
@@ -1156,6 +1158,12 @@ export function createOpenAIApiProvider(
         }
         if (!context.allowNetwork) {
           offlineRestore = restored ? context.signal : undefined;
+          // Pi can resolve an explicit model before it allows a network refresh.
+          if (!warnedLegacyCatalog && !context.signal.aborted && !proxySnapshot?.error && scope &&
+              stored?.scope === undefined && Array.isArray(stored?.models) && stored.models.length > 0) {
+            warnedLegacyCatalog = true;
+            onLegacyCatalog?.();
+          }
           if (catalogJob && (!scope || !catalogJob.key.startsWith(`${scope}\0`))) {
             refreshGeneration++;
             catalogJob.controller.abort();
@@ -1440,6 +1448,8 @@ export default async function (pi: ExtensionAPI, dependencies: {
     } catch {
       return "declared"; // Unreadable mode must not widen eligibility.
     }
-  }, reportCatalogNotes, dependencies.metadataCompile, proxySnapshot, footer);
+  }, reportCatalogNotes, dependencies.metadataCompile, proxySnapshot, footer, () => {
+    emitDiagnostic("warning", `${PROVIDER}: The old model cache has no account or gateway scope. Refresh the model list in /model or run pi --refresh --list-models before selecting a model.`);
+  });
   pi.registerProvider(provider);
 }
