@@ -15,6 +15,7 @@ import {
   SessionManager,
   VERSION,
 } from "@earendil-works/pi-coding-agent";
+import manifest from "../package.json" with { type: "json" };
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -174,6 +175,7 @@ test("provider-info reports actual transport and live connection without exposin
   assert.equal(requests, 0, "provider-info probed the network");
   assert.equal(notifications.length, 1);
   assert.equal(notifications[0]?.type, "info");
+  assert.ok(notifications[0].message.includes(`\nPlugin version: ${manifest.version}\nPi version: ${VERSION}\n`));
   assert.match(notifications[0]?.message ?? "", /Transport: not connected yet/);
   assert.match(notifications[0]?.message ?? "", /Configured transport: websocket-cached/);
   assert.match(notifications[0]?.message ?? "", new RegExp(`Server: ${baseUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));

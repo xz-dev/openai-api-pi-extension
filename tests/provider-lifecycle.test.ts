@@ -8,12 +8,15 @@ import {
   type AuthContext,
   type AuthPrompt,
 } from "@earendil-works/pi-ai";
+import { VERSION } from "@earendil-works/pi-coding-agent";
+import manifest from "../package.json" with { type: "json" };
 import { catalogScope, createOpenAIApiProvider } from "../index.ts";
 import { conflictingProxyEnv, listen, startHttpProxy } from "./fixtures/transport/loopback-proxy.ts";
 import { readJsonBody } from "./fixtures/wire-decode.ts";
 import { OUTPUT_PREFIX } from "../src/notification.ts";
 
 const PROVIDER = "openai-api-extension";
+const versionLines = `\nPlugin version: ${manifest.version}\nPi version: ${VERSION}\n`;
 const BASE_URL_ENV = "OPENAI_API_EXTENSION_BASE_URL";
 const API_KEY_ENV = "OPENAI_API_EXTENSION_API_KEY";
 const servers: Server[] = [];
@@ -1139,6 +1142,29 @@ test("provider-info shows only the fixed proxy scheme and host, even without log
   assert.doesNotMatch(notices[0].message, /private-user|private-secret/);
 });
 
+test("provider-info shows both versions without disclosing an authentication read error", async () => {
+  metadataEnv(undefined);
+  const { commands } = await loadExtension();
+  for (const mode of ["throw", "reject"]) {
+    const notices: { message: string; type?: string }[] = [];
+    const reads: string[] = [];
+    await commands.get("provider-info")!.handler("", {
+      ...notifyContext(true, notices),
+      modelRegistry: { getProviderAuth(name: string) {
+        reads.push(name);
+        const error = new Error("private credential store detail");
+        if (mode === "throw") throw error;
+        return Promise.reject(error);
+      } },
+    } as never);
+    assert.deepEqual(reads, [PROVIDER]);
+    assert.deepEqual(notices, [{
+      type: "error",
+      message: `${OUTPUT_PREFIX} OpenAI API Extension:${versionLines}Could not read authentication status.`,
+    }]);
+  }
+});
+
 test("provider-info prefixes configured and unconfigured connection results", async () => {
   metadataEnv(undefined);
   const server = await gateway("info-prefix-model");
@@ -1163,6 +1189,7 @@ test("provider-info prefixes configured and unconfigured connection results", as
   assert.equal(notices[1]?.type, "info");
   assert.ok(notices.every((notice) => notice.message.startsWith(`${OUTPUT_PREFIX} `)));
   assert.ok(notices.every((notice) => !notice.message.includes("test-key")));
+  assert.ok(notices.every((notice) => notice.message.includes(versionLines)));
   assert.ok(notices.every((notice) => !notice.message.includes("Proxy:")));
   assert.match(notices[1].message, /connected; API key valid/);
   assert.equal(appends(), 0);

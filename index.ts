@@ -8,7 +8,8 @@
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   getAgentDir,
   type ExtensionAPI,
@@ -34,7 +35,7 @@ import { createEnvironmentProxyFetch } from "pi-extension-utils/transport";
 import { adoptResponseAncestry, checkpointAncestors, checkpointCandidate, checkpointsEnabled, sharedCheckpointEndpoint, encodeCheckpointOutput, responseAncestry, type CheckpointOptions,
   type ResponseAncestryState } from "./src/checkpoint-adapter.ts";
 import { compileCatalogInWorker, type CompileDeps } from "./src/metadata-compile.ts";
-import { selectDataSource } from "./src/metadata-packages.ts";
+import { readVersionFromDisk, selectDataSource } from "./src/metadata-packages.ts";
 import {
   externalFields,
   fieldIsMissing,
@@ -69,6 +70,7 @@ import { wrapNetworkRecoveryStream, type NetworkRecoveryAttempt } from "./src/re
 import { formatRecoveryDiagnostics } from "./src/recovery-observability.ts";
 
 const PROVIDER = "openai-api-extension";
+const PLUGIN_VERSION = readVersionFromDisk(dirname(fileURLToPath(import.meta.url))) || "unknown";
 // Newer hosts require transcript-normalized tools/system messages; stock has no normalizer.
 const normalizeContext = (piAI as typeof piAI & { normalizeContext?: (context: Context) => Context }).normalizeContext;
 
@@ -1306,21 +1308,31 @@ export default async function (pi: ExtensionAPI, dependencies: {
   pi.registerCommand("provider-info", {
     description: "Show OpenAI API Extension connection status",
     handler: async (_args, ctx) => {
+      const lines = [
+        "OpenAI API Extension:",
+        `Plugin version: ${PLUGIN_VERSION}`,
+        `Pi version: ${VERSION}`,
+      ];
+      let auth;
+      try {
+        auth = await ctx.modelRegistry.getProviderAuth(PROVIDER);
+      } catch {
+        notifyPlugin(ctx, [...lines, "Could not read authentication status."].join("\n"), "error");
+        return;
+      }
       const transport = getTransport(ctx);
-      const auth = await ctx.modelRegistry.getProviderAuth(PROVIDER);
       const baseUrl = normalizeBaseUrl(auth?.auth.baseUrl);
       const apiKey = auth?.auth.apiKey?.trim();
       const sessionId = ctx.sessionManager.getSessionId();
       const actualTransport = baseUrl
         ? getActualResponsesTransport(baseUrl, sessionId) ?? "not connected yet"
         : "not connected yet";
-      const lines = [
-        "OpenAI API Extension:",
+      lines.push(
         `Transport: ${actualTransport}`,
         `Configured transport: ${transport}`,
         `Server: ${baseUrl ?? "not configured"}`,
         ...(baseUrl ? formatRecoveryDiagnostics(baseUrl, sessionId) : []),
-      ];
+      );
       if (proxySnapshot.fixedProxy) {
         const { protocol, host } = new URL(proxySnapshot.fixedProxy);
         lines.push(`Proxy: ${protocol}//${host}${proxySnapshot.proxyCa ? " (custom CA)" : ""}`);
