@@ -17,19 +17,19 @@ jobs:
       matrix:
         host: [locked, latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: npm
       - run: npm ci
-      - name: Verify installed transport uses the public Git pin
+      - name: Verify installed transport uses the pinned GitHub archive
         if: matrix.host == 'locked'
         run: |
           node <<'JS'
           const assert = require('node:assert/strict');
           const pin = require('./package.json').dependencies['pi-extension-utils'];
-          assert.match(pin, /^git\+https:\/\/github\.com\/xz-dev\/pi-extension-utils\.git#[0-9a-f]{40}$/);
+          assert.match(pin, /^https:\/\/github\.com\/xz-dev\/pi-extension-utils\/archive\/[0-9a-f]{40}\.tar\.gz$/);
           const entry = require('./package-lock.json').packages['node_modules/pi-extension-utils'];
           assert.equal(entry.resolved, pin);
           assert.ok(!entry.link);
@@ -64,8 +64,8 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: npm
@@ -74,8 +74,8 @@ jobs:
         id: transport
         shell: bash
         run: |
-          node -e 'const pin = require("./package.json").dependencies["pi-extension-utils"]; const sha = pin.split("#")[1]; if (!/^[0-9a-f]{40}$/.test(sha)) process.exit(1); console.log(`sha=${sha}`)' >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
+          node -e 'const pin = require("./package.json").dependencies["pi-extension-utils"]; const [, sha] = pin.match(/\/archive\/([0-9a-f]{40})\.tar\.gz$/); console.log(`sha=${sha}`)' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
         with:
           repository: xz-dev/pi-extension-utils
           ref: ${{ steps.transport.outputs.sha }}
