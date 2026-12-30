@@ -32,7 +32,7 @@
   "dependencies": {
     "@opencode-ai/models": "*",
     "pi-extension-utils": "https://github.com/xz-dev/pi-extension-utils/archive/40de7ec31f85597862a52185422892d6c25f8e4f.tar.gz",
-    "minimatch": "11.0.21",
+    "minimatch": "11.0.25",
     "modelparams": "*",
     "openai": "7.80.0",
     "semver": "^7.8.6",
