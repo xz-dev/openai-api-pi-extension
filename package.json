@@ -31,7 +31,7 @@
   },
   "dependencies": {
     "@opencode-ai/models": "*",
-    "pi-extension-utils": "git+https://github.com/xz-dev/pi-extension-utils.git#40de7ec31f85597862a52185422892d6c25f8e4f",
+    "pi-extension-utils": "https://github.com/xz-dev/pi-extension-utils/archive/40de7ec31f85597862a52185422892d6c25f8e4f.tar.gz",
     "minimatch": "11.0.21",
     "modelparams": "*",
     "openai": "7.80.0",
