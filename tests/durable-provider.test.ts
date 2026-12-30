@@ -46,6 +46,11 @@ async function harness(t: any) {
   const postCodecs: (string | undefined)[] = [];
   let dropFull = false;
   const http = createServer(async (request, response) => {
+    if (request.method !== "POST") {
+      response.writeHead(405, { Allow: "POST" });
+      response.end();
+      return;
+    }
     httpFrames.push(await readJsonBody(request));
     postCodecs.push(request.headers["content-encoding"]);
     if (dropFull && !httpFrames.at(-1).previous_response_id) {
@@ -132,6 +137,13 @@ async function harness(t: any) {
     set outputItems(value: typeof outputItems) { outputItems = value; },
     set mutateEvent(value: typeof mutateEvent) { mutateEvent = value; } };
 }
+
+test("durable HTTP fixture rejects bodyless GETs without recording a response frame", async (t) => {
+  const h = await harness(t);
+  const response = await fetch(`${h.model.baseUrl}/responses`, { signal: AbortSignal.timeout(3000) });
+  assert.equal(response.status, 405);
+  assert.equal(h.httpFrames.length, 0);
+});
 
 async function keeperFixture(t: import("node:test").TestContext) {
   const h = await harness(t);
