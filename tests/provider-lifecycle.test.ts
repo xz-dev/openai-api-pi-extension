@@ -934,6 +934,7 @@ for (const { label, yaml, reason } of [
 
     await commands.get("provider-info")!.handler("", ctx as never);
     assert.equal(notices.at(-1)?.type, "error");
+    assert.ok(notices.at(-1)?.message.includes(versionLines));
     assert.match(notices.at(-1)?.message ?? "", /Connection: ✗ failed/);
     assertSafe(notices.at(-1)?.message ?? "");
     for (const stream of [provider.stream, provider.streamSimple]) {

@@ -393,6 +393,7 @@ export type CatalogStatus = {
   compileMs: number | null;
   totalMs: number | null;
   configError?: string;
+  cancelled?: boolean;
   failure?: string;
 };
 
@@ -425,7 +426,7 @@ export function formatCatalogStatus(status: CatalogStatus | { outcome: "unavaila
   return [
     `Catalog: ${status.outcome}`,
     `Source: ${status.source}; stage: ${status.stage}`,
-    `Last attempt: ${stamp(status.at)}`,
+    `Last attempt: ${status.stage === "offline" ? "none (offline)" : stamp(status.at)}`,
     `Last validation: ${stamp(status.checkedAt)}`,
     `Models: ${status.count}`,
     `Catalog age: ${status.checkedAt === undefined ? "unknown" : `${Math.max(0, Date.now() - status.checkedAt)}ms`}`,
@@ -924,6 +925,7 @@ export function createOpenAIApiProvider(
     metrics: FetchMetrics;
     started: number;
     waiters: number;
+    timedOut?: boolean;
   };
   let catalogJob: CatalogJob | undefined;
   const shareCatalog = (
@@ -936,7 +938,10 @@ export function createOpenAIApiProvider(
     if (!job) {
       const controller = new AbortController();
       const generation = ++refreshGeneration;
-      const timer = warm ? setTimeout(() => controller.abort(), CONNECTION_TIMEOUT_MS) : undefined;
+      const timer = warm ? setTimeout(() => {
+        current.timedOut = true;
+        controller.abort();
+      }, CONNECTION_TIMEOUT_MS) : undefined;
       const metrics = newMetrics();
       const started = Date.now();
       const promise = start(controller.signal, metrics).finally(() => {
@@ -976,7 +981,7 @@ export function createOpenAIApiProvider(
         reject(error);
       });
     });
-    return { generation: current.generation, result, metrics: current.metrics, started: current.started };
+    return { job: current, result };
   };
   let validatedLogin:
     | { scope: string; models: readonly GatewayModel[]; checkedAt: number; etag?: string }
@@ -1194,9 +1199,9 @@ export function createOpenAIApiProvider(
       if (!context.allowNetwork || context.signal.aborted || !baseUrl || !apiKey || !scope || !inputs) return;
       if (scopedRestore) requireCurrent();
       const validator = scopedRestore && !unconditionalCatalogRefresh ? context.stored?.etag : undefined;
-      const shared = shareCatalog(`${scope}\0${validator ?? ""}\0${scopedRestore ? "warm" : "cold"}`, scopedRestore, context.signal, (signal, metrics) =>
+      const { job: shared, result } = shareCatalog(`${scope}\0${validator ?? ""}\0${scopedRestore ? "warm" : "cold"}`, scopedRestore, context.signal, (signal, metrics) =>
         fetchEnrichedCatalog(baseUrl, apiKey, signal, metadataDeps, proxySnapshot, validator, metrics, inputs, !scopedRestore));
-      const validation = shared.result.then(async (loaded) => {
+      const validation = result.then(async (loaded) => {
         if (context.signal.aborted || shared.generation !== refreshGeneration) return;
         const refreshed = loaded?.models ?? restored;
         if (!refreshed) throw new Error("Model discovery returned 304 without a local catalog");
@@ -1225,6 +1230,10 @@ export function createOpenAIApiProvider(
         if (shared.generation !== refreshGeneration) return;
         const denied = !context.signal.aborted && isCatalogDenial(error);
         const configError = error instanceof MetadataConfigError;
+        // shareCatalog rejects a cancelled waiter with AbortError even for caller deadlines.
+        const callerAborted = context.signal.aborted && isAbortError(error);
+        const timedOut = shared.timedOut || (callerAborted && context.signal.reason?.name === "TimeoutError");
+        const cancelled = callerAborted && !timedOut;
         const fallback = !denied && scopedRestore && stillCurrent();
         if (!denied && scopedRestore && !fallback) models = [];
         catalogStatus.set(provider, {
@@ -1232,7 +1241,8 @@ export function createOpenAIApiProvider(
           outcome: fallback ? "cached" : "unavailable", source: fallback ? "snapshot" : "none",
           checkedAt: fallback ? context.stored?.checkedAt : undefined, count: fallback ? models.length : 0,
           etag: fallback && Boolean(context.stored?.etag), configError: configError ? "invalid local metadata" : undefined,
-          failure: configError ? undefined : catalogFailure(error),
+          cancelled,
+          failure: configError || cancelled ? undefined : timedOut ? "timeout" : catalogFailure(error),
         });
         if (denied) {
           models = [];
@@ -1379,9 +1389,14 @@ export default async function (pi: ExtensionAPI, dependencies: {
       const configError = "configError" in status ? status.configError : undefined;
       const failure = "failure" in status ? status.failure : undefined;
       const connected = Boolean(configError) || status.outcome === "200" || status.outcome === "304";
+      const connection = connected ? "Last validation — Connection: ✓ connected; API key valid (not a live probe)"
+        : failure ? "Connection: ✗ failed"
+        : "cancelled" in status && status.cancelled ? "Connection: not verified (catalog refresh cancelled)"
+        : "stage" in status && status.stage === "offline" ? "Connection: not checked (offline snapshot)"
+        : "Connection: catalog status unavailable";
       notifyPlugin(ctx, [
         ...lines,
-        connected ? "Last validation — Connection: ✓ connected; API key valid (not a live probe)" : failure ? "Connection: ✗ failed" : "Connection: catalog status unavailable",
+        connection,
         ...formatCatalogStatus(status),
         ...(failure && !configError ? [`Reason: ${failure}`] : []),
       ].join("\n"), configError ? "warning" : failure && !connected ? "error" : "info", [apiKey]);
