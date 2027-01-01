@@ -34,7 +34,7 @@ pi -e git:github.com/xz-dev/openai-api-pi-extension --provider openai-api-extens
 ```text
 /login openai-api-extension      # enter gateway base URL and API key
 pi --refresh --list-models       # first model discovery on a fresh install
-/provider-info                   # connection, transport and model count
+/provider-info                   # plugin and Pi versions, connection, transport and model count
 /provider-metadata               # export the compiled metadata view
 /provider-metadata check|update  # check or update the metadata data packages
 ```

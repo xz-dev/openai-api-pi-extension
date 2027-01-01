@@ -158,8 +158,9 @@ Run:
 /provider-info
 ```
 
-The command probes the configured gateway with the effective API key and shows
-the last transport this plugin actually used, Pi's configured transport, server
-URL, connection/key validity, and live usable model count. Before the first
-model request, actual transport is reported as `not connected yet`. It never
-prints the API key.
+The command shows the plugin package version and running Pi version, even before
+login. It reports the last transport used, Pi's configured transport, server URL,
+last catalog validation and model count without probing the gateway. An offline
+snapshot or cancelled refresh does not confirm or rule out connectivity. Before
+the first model request, actual transport is reported as `not connected yet`.
+The command never prints the API key.
