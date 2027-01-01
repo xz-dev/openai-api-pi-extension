@@ -10,6 +10,12 @@ provider refresh: `/login`, interactive background refresh, or
 `pi --refresh --list-models`. Which models are registered is described in
 [model metadata](model-metadata.md#upstream-catalog-and-registration).
 
+The request and snapshot scope use the same `client_version`. Pi builds named
+`X.Y.Z-xz.<number>.<number>.g<hex>` use `X.Y.Z`, so switching builds of that
+release preserves the snapshot and ETag. Other versions are sent unchanged.
+After upgrading from a full-build scope, run `pi --refresh --list-models`
+once to populate the new scope.
+
 Set `OPENAI_API_EXTENSION_UNCONDITIONAL_CATALOG_REFRESH=1` before starting Pi
 if a gateway mishandles conditional requests. Online refreshes then omit
 `If-None-Match` and compile each successful 200 response. Offline startup still
