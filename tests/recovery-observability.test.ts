@@ -262,8 +262,14 @@ test("/provider-info renders detailed redacted recovery diagnostics", async (t) 
   assert.ok(address && typeof address === "object");
   const baseUrl = `http://127.0.0.1:${address.port}/v1`;
   observeResponsesRetentionHandshake(baseUrl, "test", "http", 200, "v1; grace=300", validProof);
+  observeResponsesRetentionHandshake(baseUrl, "test", "websocket", 101, "v1; grace=300", validProof, true);
+  // Synthetic rendering fixture only: the bridge currently replays via SSE GET, not WS resume.
+  observeRecoveryEvent(baseUrl, "test", {
+    label: "WS/recovery", transport: "websocket", kind: "websocket-resume", attempt: 1, cursor: 5, outcome: "interrupted",
+  });
   observeRecoveryEvent(baseUrl, "test", {
     label: "SSE/recovery", transport: "sse", kind: "background-get", cursor: 7, attempt: 2, rejectedStatus: 503,
+    originTransport: "websocket", fallback: "websocket→sse",
     error: new Error(`socket lost Bearer provider-info-key resp_secret`),
   });
 
@@ -290,8 +296,10 @@ test("/provider-info renders detailed redacted recovery diagnostics", async (t) 
   const message = notices.at(-1)?.message ?? "";
   assert.match(message, /Retention handshake HTTP: observed v1 grace=300s/);
   assert.match(message, /not negotiated by this plugin/);
-  assert.match(message, /Actual same-response recovery: 1 event observed/);
-  assert.match(message, /Recovery event: SSE\/recovery background-get attempt=2 cursor=7/);
+  assert.match(message, /Retention handshake WS 101: negotiated v1 grace=300s \(WS 101, /);
+  assert.match(message, /Actual same-response recovery: 2 events observed/);
+  assert.match(message, /Recovery event: WS\/recovery websocket-resume attempt=1 cursor=5 outcome=interrupted/);
+  assert.match(message, /Recovery event: SSE\/recovery background-get attempt=2 cursor=7 origin=websocket fallback=websocket→sse/);
   assert.match(message, /rejectedStatus=503/);
   assert.match(message, /cross-call recovery unavailable/);
   assert.ok(!message.includes(validProof), "opaque proof must never be printed");
