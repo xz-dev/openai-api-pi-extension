@@ -97,3 +97,31 @@ test("a cold catalog failure stays visible and does not publish an empty catalog
   assert.deepEqual(provider.getModels(), []);
   server.close();
 });
+
+test("cold transport failures report only the stage, failure and retry advice", async (t) => {
+  const secret = "https://private.example/test-key";
+  const fetch = t.mock.method(globalThis, "fetch", async () => {
+    throw new TypeError(secret, { cause: Object.assign(new Error(secret), { code: "UND_ERR_HEADERS_TIMEOUT" }) });
+  });
+  const notices: string[] = [];
+  const provider = createOpenAIApiProvider([], (message) => notices.push(message));
+  const refresh = context("https://gateway.example/v1", true);
+  const check = async (failure: string) => {
+    const message = `Model discovery ${failure}; no compatible cached catalog. Retry pi --refresh --list-models.`;
+    await assert.rejects(provider.refreshModels!(refresh.value), { message });
+    assert.deepEqual(notices.splice(0), [message]);
+    assert.deepEqual(provider.getModels(), []);
+  };
+  await check("timed out (headers, UND_ERR_HEADERS_TIMEOUT)");
+  fetch.mock.mockImplementation(async () => new Response(new ReadableStream({
+    start(controller) { controller.error(new DOMException(secret, "AbortError")); },
+  })));
+  await check("failed due to a transport interruption (body)");
+  fetch.mock.mockImplementation(async () => {
+    await Promise.resolve();
+    refresh.controller.abort();
+    throw new DOMException(secret, "AbortError");
+  });
+  await assert.rejects(provider.refreshModels!(refresh.value), { name: "AbortError" });
+  assert.deepEqual(notices, []);
+});

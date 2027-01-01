@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { VERSION } from "@earendil-works/pi-coding-agent";
-import { fetchModels, isConversationalTextModel, mapCatalog, mapModel, normalizeBaseUrl } from "../index.ts";
+import { catalogClientVersion, fetchModels, isConversationalTextModel, mapCatalog, mapModel, normalizeBaseUrl } from "../index.ts";
 
 test("normalizeBaseUrl trims, strips slashes, rejects non-http", () => {
   assert.equal(normalizeBaseUrl("  https://gw.example.com/v1/  "), "https://gw.example.com/v1");
@@ -157,7 +157,7 @@ test("fetchModels requests the catalog and accepts both Codex models[] and OpenA
     const models = await fetchModels("https://gateway.example/v1", "secret-key");
     assert.equal(models.length, 1);
     assert.equal(models[0].id, "gpt-x");
-    assert.equal(requestedUrl, `https://gateway.example/v1/models?client_version=${VERSION}`);
+    assert.equal(requestedUrl, `https://gateway.example/v1/models?${new URLSearchParams({ client_version: catalogClientVersion(VERSION) })}`);
   } finally {
     globalThis.fetch = originalFetch;
   }

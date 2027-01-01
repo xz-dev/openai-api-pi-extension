@@ -67,7 +67,7 @@ import {
 import { createNetworkRecoveryBudget, isBackgroundReplayGet, isTransientNetworkError, observeSseNetworkResponse,
   type BridgeNetworkFailure, type NetworkRetryDelayMs } from "./src/network-recovery.ts";
 import { wrapNetworkRecoveryStream, type NetworkRecoveryAttempt } from "./src/recovery-stream.ts";
-import { formatRecoveryDiagnostics } from "./src/recovery-observability.ts";
+import { formatRecoveryDiagnostics, sanitizeRecoveryDiagnostic } from "./src/recovery-observability.ts";
 
 const PROVIDER = "openai-api-extension";
 const PLUGIN_VERSION = readVersionFromDisk(dirname(fileURLToPath(import.meta.url))) || "unknown";
@@ -126,9 +126,13 @@ function isAbortError(error: unknown, signal?: AbortSignal): boolean {
   return Boolean(signal?.aborted) || (error instanceof Error && error.name === "AbortError");
 }
 
+export function catalogClientVersion(version: string): string {
+  return version.replace(/^(\d+\.\d+\.\d+)-xz\.\d+\.\d+\.g[0-9a-f]+$/, "$1");
+}
+
 function catalogUrl(baseUrl: string, clientVersion: string) {
   const url = new URL(`${baseUrl}/models`);
-  url.searchParams.set("client_version", clientVersion);
+  url.searchParams.set("client_version", catalogClientVersion(clientVersion));
   return url;
 }
 
@@ -437,10 +441,21 @@ export function formatCatalogStatus(status: CatalogStatus | { outcome: "unavaila
   ];
 }
 
+function coldCatalogFailure(error: unknown, stage: string): Error {
+  const detail = sanitizeRecoveryDiagnostic(error);
+  const timeout = /\b(?:TimeoutError|ETIMEDOUT|UND_ERR_\w+_TIMEOUT)\b/.test(detail);
+  const code = /\bcode=(\w+)/.exec(detail)?.[1];
+  const failure = timeout ? "timed out" : "failed due to a transport interruption";
+  const diagnostic = new Error(`Model discovery ${failure} (${stage}${code ? `, ${code}` : ""}); no compatible cached catalog. Retry pi --refresh --list-models.`);
+  if (timeout) diagnostic.name = "TimeoutError";
+  return diagnostic;
+}
+
 /** Fetches the raw gateway catalog after checking the loaded proxy configuration. */
 export async function fetchCatalog(
   baseUrl: string, apiKey: string, signal?: AbortSignal, proxySnapshot?: PluginProxySnapshot, validator?: string,
   metrics?: FetchMetrics,
+  cold = false,
 ): Promise<{ entries: unknown[]; etag?: string } | null> {
   if (proxySnapshot?.error) throw new Error(proxySnapshot.error);
   const fixedProxy = proxySnapshot?.fixedProxy;
@@ -452,6 +467,7 @@ export async function fetchCatalog(
     redirect: "error",
     signal,
   }).catch((error) => {
+    if (cold && !signal?.aborted) throw coldCatalogFailure(error, "headers");
     if (fixedProxy === undefined) throw error;
     signal?.throwIfAborted();
     throw new Error("Model discovery request through the configured proxy failed");
@@ -482,6 +498,7 @@ export async function fetchCatalog(
   if (metrics) metrics.stage = "body";
   const bodyStarted = Date.now();
   const text = await response.text().catch((error) => {
+    if (cold && !signal?.aborted) throw coldCatalogFailure(error, "body");
     if (fixedProxy === undefined) throw error;
     signal?.throwIfAborted();
     throw new Error("Model discovery did not return valid JSON");
@@ -749,8 +766,9 @@ export async function fetchEnrichedCatalog(
   validator?: string,
   metrics?: FetchMetrics,
   inputs = catalogInputs(deps),
+  cold = false,
 ): Promise<(CatalogEnrichment & { etag?: string }) | null> {
-  const fetched = await fetchCatalog(baseUrl, apiKey, signal, proxySnapshot, validator, metrics);
+  const fetched = await fetchCatalog(baseUrl, apiKey, signal, proxySnapshot, validator, metrics, cold);
   if (fetched === null) return null;
   if (metrics) metrics.stage = "compile";
   const compileStarted = Date.now();
@@ -1177,7 +1195,7 @@ export function createOpenAIApiProvider(
       if (scopedRestore) requireCurrent();
       const validator = scopedRestore && !unconditionalCatalogRefresh ? context.stored?.etag : undefined;
       const shared = shareCatalog(`${scope}\0${validator ?? ""}\0${scopedRestore ? "warm" : "cold"}`, scopedRestore, context.signal, (signal, metrics) =>
-        fetchEnrichedCatalog(baseUrl, apiKey, signal, metadataDeps, proxySnapshot, validator, metrics, inputs));
+        fetchEnrichedCatalog(baseUrl, apiKey, signal, metadataDeps, proxySnapshot, validator, metrics, inputs, !scopedRestore));
       const validation = shared.result.then(async (loaded) => {
         if (context.signal.aborted || shared.generation !== refreshGeneration) return;
         const refreshed = loaded?.models ?? restored;

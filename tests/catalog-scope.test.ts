@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
-import { createOpenAIApiProvider, catalogScope, type GatewayModel } from "../index.ts";
+import { catalogClientVersion, createOpenAIApiProvider, catalogScope, type GatewayModel } from "../index.ts";
 
 const stored: GatewayModel = {
   id: "stored-model",
@@ -55,6 +55,19 @@ test("scope changes when the endpoint, account or client version changes", () =>
   assert.notEqual(catalogScope("https://gateway.example/v1", "account-a", "1"), catalogScope("https://gateway.example/v1", "account-b", "1"));
   assert.notEqual(catalogScope("https://gateway.example/v1", "account-a", "1"), catalogScope("https://gateway.example/v1", "account-a", "2"));
   assert.equal(catalogScope("https://gateway.example/v1", "account-a", "1").includes("account-a"), false);
+});
+
+test("only xz build revisions of the same Pi release share the catalog URL and scope", () => {
+  const scope = (version: string) => catalogScope("https://gateway.example/v1", "account-a", version);
+  for (const build of ["1.12.0-xz.560.1.g23af2908", "1.12.0-xz.561.1.g4ac137c9"]) {
+    assert.equal(catalogClientVersion(build), "1.12.0");
+    assert.equal(scope(build), scope("1.12.0"));
+  }
+  assert.notEqual(scope("1.12.1-xz.561.1.g4ac137c9"), scope("1.12.0"));
+  for (const version of ["1.12.0-rc.1", "1.12.0-xz.561", "1.12.0-xz.561.1.g4ac137c9-dirty", "1.12.0+build"]) {
+    assert.equal(catalogClientVersion(version), version);
+    assert.notEqual(scope(version), scope("1.12.0"));
+  }
 });
 
 test("logout and a mismatched scope do not restore the snapshot or send its validator", async () => {

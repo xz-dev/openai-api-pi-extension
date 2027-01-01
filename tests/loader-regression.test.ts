@@ -15,6 +15,7 @@ import {
   SessionManager,
   VERSION,
 } from "@earendil-works/pi-coding-agent";
+import { catalogClientVersion } from "../index.ts";
 import manifest from "../package.json" with { type: "json" };
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -79,7 +80,7 @@ test("provider-info reports actual transport and live connection without exposin
   let requests = 0;
   const server = createServer((request, response) => {
     requests += 1;
-    assert.equal(request.url, `/v1/models?client_version=${VERSION}`);
+    assert.equal(request.url, `/v1/models?${new URLSearchParams({ client_version: catalogClientVersion(VERSION) })}`);
     assert.equal(request.headers.authorization, "Bearer provider-info-key");
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify({
@@ -196,7 +197,7 @@ test("real Pi runtime lets process environment override stored fields independen
   for (const { field, envBaseUrl } of cases) {
     let expectedBaseUrl = "";
     const server = createServer((request, response) => {
-      assert.equal(request.url, `/v1/models?client_version=${VERSION}`);
+      assert.equal(request.url, `/v1/models?${new URLSearchParams({ client_version: catalogClientVersion(VERSION) })}`);
       assert.equal(request.headers.authorization, "Bearer current-key");
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({
